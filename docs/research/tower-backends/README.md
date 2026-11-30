@@ -1,5 +1,7 @@
 # Tower and legacy Miao backends on Linux
 
+This report records the November 29 baseline. The [follow-up measurements and regression results](follow-up.md) cover the fixes, the daemon-backed Codex policy, and the warm SSH launch profile.
+
 Tower published ordinary Claude status changes about half a second sooner than legacy. Warm SSH attachment took 47 ms longer at the median, and an attached Tower session used about 21 MiB more peer memory. Both backends completed every standard real-agent turn. The most serious finding was shared. Detaching and reattaching with the default window-close policy could terminate a remote worker. Tower also lost dashboard flag edits, could leave the local dashboard stale after a correct disk write, and selected a different Codex execution mode over SSH.
 
 Miao `56d648ee` (0.18.0), Tower `239e6a49`, native x86-64 release builds. Tests ran on November 29, 2026, US Eastern time. Direct-local means the dashboard launches the agent on the user's terminal. SSH means a dashboard connects to a separate login environment and attaches a local terminal to a peer-owned PTY. The pooled-localhost control used this machine’s daemon and a local socket.
@@ -120,7 +122,7 @@ cargo build --release --locked --offline -p captain-miao -p captain-miao-server
 tower_manifest=$(cargo metadata --locked --offline --format-version 1 |
   jq -r '.packages[] | select(.name == "tower-launcher") | .manifest_path')
 tower_root=$(dirname "$(dirname "$(dirname "$tower_manifest")")")
-cargo build --release --locked --offline --manifest-path "$tower_root/Cargo.toml" \
+cargo build --release --locked --offline --manifest-path "$tower_root/Cargo.toml" --target-dir "$PWD/target" \
   --bin tower --bin tower-cli --bin tower-terminal-pool
 
 study_dir=$(mktemp -d)
