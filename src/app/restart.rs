@@ -2,7 +2,7 @@
 //! independently. A session belongs to at most one pending restart, and batch
 //! totals count completions rather than submitted requests.
 use super::{KillWindow, RestartSpec};
-use crate::backend::{BindingPresence, KillOutcome};
+use crate::backend::{BindingPresence, BindingSource, KillOutcome};
 use crate::state::{HostId, SessionKey};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
@@ -10,13 +10,26 @@ use tokio::sync::mpsc;
 
 pub(super) type Opened = (
     Job,
-    Result<(String, crate::terminal::SpawnResult, std::sync::Arc<str>), String>,
+    Result<
+        (
+            Replacement,
+            crate::terminal::SpawnResult,
+            std::sync::Arc<str>,
+        ),
+        String,
+    >,
 );
+
+#[derive(Clone)]
+pub(super) struct Replacement {
+    pub(super) source: BindingSource,
+    pub(super) token: String,
+}
 
 #[derive(Clone)]
 pub(super) struct Job {
     batch: u64,
-    pub(super) replacement_token: Option<String>,
+    pub(super) replacement: Option<Replacement>,
     pub(super) launched_at: Option<Instant>,
     replacement_seen: bool,
     pub(super) reuse_replacement: bool,
@@ -56,7 +69,7 @@ struct Batch {
 pub(super) struct Restarts {
     queued: VecDeque<Job>,
     pending: HashSet<(HostId, SessionKey)>,
-    pending_replacements: HashMap<(HostId, SessionKey), (String, bool)>,
+    pending_replacements: HashMap<(HostId, SessionKey), (Replacement, bool)>,
     failed: HashMap<(HostId, SessionKey), Job>,
     batches: HashMap<u64, Batch>,
     next_batch: u64,
@@ -82,7 +95,7 @@ impl Restarts {
     pub(super) fn enqueue(
         &mut self,
         specs: Vec<RestartSpec>,
-        mut presence: impl FnMut(&HostId, &str) -> BindingPresence,
+        mut presence: impl FnMut(&HostId, &Replacement) -> BindingPresence,
     ) -> usize {
         self.next_batch += 1;
         let batch = self.next_batch;
@@ -96,14 +109,14 @@ impl Restarts {
                 batch,
                 spec,
                 window: None,
-                replacement_token: None,
+                replacement: None,
                 launched_at: None,
                 replacement_seen: false,
                 reuse_replacement: false,
                 cleanup_confirmed: false,
             };
             if let Some(previous) = self.failed.get(&key) {
-                let status = presence(&key.0, previous.replacement_token.as_deref().unwrap());
+                let status = presence(&key.0, previous.replacement.as_ref().unwrap());
                 match status {
                     BindingPresence::Present(crate::state::SessionStatus::FailedToStart) => {}
                     BindingPresence::Missing if previous.replacement_seen => {}
@@ -147,10 +160,10 @@ impl Restarts {
 
     pub(super) fn observe_failed(
         &mut self,
-        mut presence: impl FnMut(&HostId, &str) -> BindingPresence,
+        mut presence: impl FnMut(&HostId, &Replacement) -> BindingPresence,
     ) {
         self.failed.retain(|(host, _), job| {
-            match presence(host, job.replacement_token.as_deref().unwrap()) {
+            match presence(host, job.replacement.as_ref().unwrap()) {
                 BindingPresence::Present(_) => {
                     job.replacement_seen = true;
                     true
@@ -182,20 +195,20 @@ impl Restarts {
         let _ = self.tx.send(Completion { job, outcome });
     }
     fn track_replacement(&mut self, job: &Job) {
-        if let Some(token) = &job.replacement_token {
+        if let Some(replacement) = &job.replacement {
             self.pending_replacements
                 .entry((job.spec.host.clone(), job.spec.key.clone()))
-                .or_insert_with(|| (token.clone(), job.replacement_seen));
+                .or_insert_with(|| (replacement.clone(), job.replacement_seen));
         }
     }
 
     /// Positive observations are cheap to take from the dashboard's existing
     /// rows. Keep them here while the job itself belongs to a cleanup worker.
     pub(super) fn observe_pending(&mut self, rows: &[crate::state::LauncherState]) {
-        for ((host, _), (token, seen)) in &mut self.pending_replacements {
-            *seen |= rows
-                .iter()
-                .any(|row| &row.host == host && row.binding_token() == Some(token.as_str()));
+        for ((host, _), (replacement, seen)) in &mut self.pending_replacements {
+            *seen |= rows.iter().any(|row| {
+                &row.host == host && replacement.source.owns_binding(row, &replacement.token)
+            });
         }
     }
 
@@ -231,7 +244,7 @@ impl Restarts {
         if matches!(
             result.outcome,
             KillOutcome::Failed(_) | KillOutcome::Unreachable | KillOutcome::Forced(_)
-        ) && result.job.replacement_token.is_some()
+        ) && result.job.replacement.is_some()
         {
             let mut job = result.job.clone();
             job.replacement_seen |= seen;
@@ -287,6 +300,13 @@ mod tests {
     use super::*;
     use crate::agent::AgentKind;
 
+    fn waiting_replacement() -> Replacement {
+        Replacement {
+            source: BindingSource::MiaoServer,
+            token: "waiting-replacement".into(),
+        }
+    }
+
     fn spec(pid: u32) -> RestartSpec {
         RestartSpec {
             agent: AgentKind::Codex,
@@ -336,7 +356,7 @@ mod tests {
                 let job = restarts.next().unwrap();
                 assert!(job.cleanup_confirmed);
                 assert!(!job.needs_cleanup_before_launch());
-                assert!(job.replacement_token.is_none());
+                assert!(job.replacement.is_none());
                 assert_eq!(
                     job.window.unwrap().binding_token.as_deref(),
                     Some("old-pool")
@@ -407,7 +427,7 @@ mod tests {
         let mut restarts = Restarts::default();
         restarts.enqueue(vec![spec(1)], |_, _| BindingPresence::Missing);
         let mut job = restarts.next().unwrap();
-        job.replacement_token = Some("waiting-replacement".into());
+        job.replacement = Some(waiting_replacement());
         job.launched_at = Some(Instant::now());
         restarts.finish(job, KillOutcome::Failed("cleanup refused".into()));
         let result = restarts.try_recv().unwrap();
@@ -452,7 +472,7 @@ mod tests {
     fn fail_with_replacement(restarts: &mut Restarts, launched_at: Instant) {
         restarts.enqueue(vec![spec(1)], |_, _| BindingPresence::Missing);
         let mut job = restarts.next().unwrap();
-        job.replacement_token = Some("waiting-replacement".into());
+        job.replacement = Some(waiting_replacement());
         job.launched_at = Some(launched_at);
         restarts.finish(job, KillOutcome::Failed("cleanup refused".into()));
         let result = restarts.try_recv().unwrap();
@@ -463,8 +483,9 @@ mod tests {
     async fn retry_preserves_the_full_cleanup_budget_and_rechecks_after_queueing() {
         let mut restarts = Restarts::default();
         fail_with_replacement(&mut restarts, Instant::now());
-        let waiting =
-            |_: &HostId, _: &str| BindingPresence::Present(crate::state::SessionStatus::Starting);
+        let waiting = |_: &HostId, _: &Replacement| {
+            BindingPresence::Present(crate::state::SessionStatus::Starting)
+        };
         assert_eq!(restarts.enqueue(vec![spec(1)], waiting), 1);
         // Model the queue consuming the remaining retry window before launch.
         restarts.queued.front_mut().unwrap().launched_at = Some(
@@ -523,7 +544,7 @@ mod tests {
         let mut restarts = Restarts::default();
         restarts.enqueue(vec![spec(1)], |_, _| BindingPresence::Missing);
         let mut job = restarts.next().unwrap();
-        job.replacement_token = Some("waiting-replacement".into());
+        job.replacement = Some(waiting_replacement());
         job.launched_at = Some(Instant::now());
         let (release, wait) = tokio::sync::oneshot::channel();
         restarts.wait_for_cleanup(
@@ -538,7 +559,14 @@ mod tests {
             crate::state::SessionStatus::Starting,
         );
         row.host = HostId("test-host".into());
-        row.launch_id = Some("waiting-replacement".into());
+        row.pool_session = Some("waiting-replacement".into());
+        let mut tower_row = row.clone();
+        tower_row.launcher_pid = 0x8000_0001;
+        restarts.observe_pending(&[tower_row]);
+        assert!(
+            !restarts.pending_replacements.values().next().unwrap().1,
+            "an identical token on Tower cannot confirm the miao-server reservation"
+        );
         restarts.observe_pending(&[row]);
         restarts.observe_pending(&[]); // It disappeared while the RPC was pending.
         release.send(()).unwrap();

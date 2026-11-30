@@ -1000,6 +1000,28 @@ pub(crate) enum BindingPresence {
     Present(crate::state::SessionStatus),
 }
 
+/// The host snapshot that can confirm a reservation's binding token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingSource {
+    Local,
+    MiaoServer,
+    Tower,
+}
+
+impl BindingSource {
+    pub(crate) fn owns_binding(self, row: &LauncherState, token: &str) -> bool {
+        row.binding_token() == Some(token)
+            && match self {
+                Self::Local => row.pool_session.is_none(),
+                Self::MiaoServer => row.pool_session.is_some() && !is_tower_key(&row.key()),
+                Self::Tower => is_tower_key(&row.key()),
+            }
+    }
+}
+
+type OpenSessionTask =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<LaunchPlan>> + Send>>;
+
 impl Backend {
     /// Check the unfiltered host mirror too: a row hidden during Kill still
     /// owns its conversation. Only a Tower resume can reuse a running owner.
@@ -1023,35 +1045,31 @@ impl Backend {
             && !remote.presumed_dead.lock().unwrap().contains_key(&key)
     }
 
-    pub(crate) fn binding_presence(&self, token: &str) -> BindingPresence {
-        let status = match self {
-            Self::Local(host) => host
+    pub(crate) fn binding_presence(&self, source: BindingSource, token: &str) -> BindingPresence {
+        let status = match (self, source) {
+            (Self::Local(host), BindingSource::Local) => host
                 .list_sessions()
                 .into_iter()
-                .find(|row| row.binding_token() == Some(token))
+                .find(|row| source.owns_binding(row, token))
                 .map(|row| row.status),
-            Self::Remote(remote) => {
-                // Only a source that is reporting counts, either way.
-                let legacy = remote.mirrored.load(Ordering::Relaxed);
-                let mut rows = Vec::new();
-                if legacy {
-                    rows.extend(remote.mirror.lock().unwrap().values().cloned());
-                }
-                let tower = remote.tower.as_ref().is_none_or(|tower| {
-                    if tower.reported() {
-                        rows.extend(tower.rows());
-                    }
-                    tower.reported()
-                });
-                let found = rows
-                    .into_iter()
-                    .find(|row| row.binding_token() == Some(token))
-                    .map(|row| row.status);
-                if found.is_none() && !(tower && (legacy || remote.ssh_tower().is_some())) {
+            (Self::Remote(remote), BindingSource::MiaoServer) => {
+                let rows = remote.mirror.lock().unwrap();
+                if !remote.mirrored.load(Ordering::Relaxed) || !remote.conn_state().is_connected() {
                     return BindingPresence::Unknown;
                 }
-                found
+                rows.values()
+                    .find(|row| source.owns_binding(row, token))
+                    .map(|row| row.status.clone())
             }
+            (Self::Remote(remote), BindingSource::Tower) => {
+                return remote
+                    .tower
+                    .as_ref()
+                    .map_or(BindingPresence::Unknown, |tower| {
+                        tower.binding_presence(token)
+                    });
+            }
+            _ => return BindingPresence::Unknown,
         };
         status.map_or(BindingPresence::Missing, BindingPresence::Present)
     }
@@ -1473,22 +1491,31 @@ impl Backend {
 
     /// Owned launch operation for the dashboard's background worker. Never
     /// retry automatically: an unacknowledged reservation may have succeeded.
-    pub(crate) fn open_session_task(
+    pub(crate) fn open_session_task(&self, spec: OpenSpec) -> OpenSessionTask {
+        self.open_session_with_source(spec).1
+    }
+
+    /// Restarts retain the reservation source even if the host configuration
+    /// changes before cleanup finishes.
+    pub(crate) fn open_session_with_source(
         &self,
         spec: OpenSpec,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<LaunchPlan>> + Send>>
-    {
+    ) -> (BindingSource, OpenSessionTask) {
         match self {
             Backend::Local(host) => {
                 let plan = host.open_session(&spec);
-                Box::pin(async move { plan })
+                (BindingSource::Local, Box::pin(async move { plan }))
             }
             Backend::Remote(remote) => {
+                if let Some(tower) = remote.tower.as_ref().filter(|tower| tower.enabled) {
+                    let tower = Arc::clone(tower);
+                    return (
+                        BindingSource::Tower,
+                        Box::pin(async move { tower.open(spec).await }),
+                    );
+                }
                 let remote = Arc::clone(remote);
-                Box::pin(async move {
-                    if let Some(tower) = remote.tower.as_ref().filter(|tower| tower.enabled) {
-                        return tower.open(spec).await;
-                    }
+                let task = async move {
                     let inherit_env = crate::config::get().remote.inherit_env.clone();
                     let start = Instant::now();
                     let reply = remote
@@ -1504,7 +1531,8 @@ impl Backend {
                         "miao-server OpenSession replied"
                     );
                     remote.opened_plan(Some(reply), &inherit_env)
-                })
+                };
+                (BindingSource::MiaoServer, Box::pin(task))
             }
         }
     }
@@ -2320,17 +2348,18 @@ impl RemoteBackend {
         rows
     }
 
-    /// Whether every account the host gives of its sessions is known and
-    /// lacks `key`. A disconnect is not proof that a session ended.
+    /// Only the session's owner can confirm removal from its live snapshot.
     fn reports_gone(&self, key: &SessionKey) -> bool {
-        let tower_lacks = self
-            .tower
-            .as_ref()
-            .is_none_or(|tower| tower.reported() && tower.id(key).is_none());
-        // Only Tower can say one of its own sessions ended.
-        let legacy_lacks = tower_remote::is_tower_key(key)
-            || (self.mirrored.load(Ordering::Relaxed) && self.conn_state().is_connected());
-        tower_lacks && legacy_lacks && !self.mirror.lock().unwrap().contains_key(key)
+        if tower_remote::is_tower_key(key) {
+            return self
+                .tower
+                .as_ref()
+                .is_some_and(|tower| tower.reports_gone(key));
+        }
+        let mirror = self.mirror.lock().unwrap();
+        self.mirrored.load(Ordering::Relaxed)
+            && self.conn_state().is_connected()
+            && !mirror.contains_key(key)
     }
 
     /// Hide `key`'s row now, on the strength of a kill we are only about to
@@ -4298,25 +4327,51 @@ mod tests {
     fn binding_presence_uses_host_truth_without_optimistic_hides() {
         let mut row = test_state(123);
         row.pool_session = Some("replacement".into());
-        let remote =
-            RemoteBackend::unconnected_for_tests(HostId("test-host".into()), vec![row.clone()]);
+        let (remote, _, _) = RemoteBackend::build(
+            &Transport::Ssh {
+                target: "example".into(),
+                local_sock: PathBuf::new(),
+                options: vec![],
+                forwards: vec![],
+                clipboard: false,
+                tower: false,
+            },
+            HostId("test-host".into()),
+        );
+        remote.mirror.lock().unwrap().insert(row.key(), row.clone());
         remote.simulate_link_for_tests(ConnState::Connected, true);
         let backend = Backend::Remote(remote.clone());
+        let (source, _open) = backend.open_session_with_source(OpenSpec {
+            agent: row.agent,
+            cwd: row.cwd.clone(),
+            resume: None,
+            worktree: None,
+        });
+        assert_eq!(source, BindingSource::MiaoServer);
+        assert_eq!(
+            backend.binding_presence(BindingSource::Tower, "replacement"),
+            BindingPresence::Unknown
+        );
         backend.presume_killed(&row.key());
         assert!(remote.list_sessions().is_empty());
         assert_eq!(
-            backend.binding_presence("replacement"),
+            backend.binding_presence(source, "replacement"),
             BindingPresence::Present(crate::state::SessionStatus::Idle)
         );
-        remote.simulate_link_for_tests(ConnState::Disconnected, false);
+        remote.simulate_link_for_tests(ConnState::Disconnected, true);
         assert_eq!(
-            backend.binding_presence("replacement"),
+            backend.binding_presence(source, "replacement"),
             BindingPresence::Unknown
         );
         remote.mirror.lock().unwrap().clear();
+        remote.simulate_link_for_tests(ConnState::Connected, false);
+        assert_eq!(
+            backend.binding_presence(source, "replacement"),
+            BindingPresence::Unknown
+        );
         remote.simulate_link_for_tests(ConnState::Connected, true);
         assert_eq!(
-            backend.binding_presence("replacement"),
+            backend.binding_presence(source, "replacement"),
             BindingPresence::Missing
         );
     }

@@ -364,6 +364,17 @@ impl TowerLink {
         self.mirrored.load(Ordering::Relaxed)
     }
 
+    pub(super) fn binding_presence(&self, token: &str) -> super::BindingPresence {
+        let rows = self.rows.lock().unwrap();
+        if !self.reported() {
+            return super::BindingPresence::Unknown;
+        }
+        rows.get(token)
+            .map_or(super::BindingPresence::Missing, |row| {
+                super::BindingPresence::Present(row.state.status.clone())
+            })
+    }
+
     pub(super) fn confirmed_open(&self, id: &str) -> Option<super::PublishedOpen> {
         if !self.reported() {
             return None;
@@ -386,6 +397,11 @@ impl TowerLink {
             .iter()
             .find(|(_, row)| &row.state.key() == key)
             .map(|(id, _)| id.clone())
+    }
+
+    pub(super) fn reports_gone(&self, key: &SessionKey) -> bool {
+        let rows = self.rows.lock().unwrap();
+        self.reported() && !rows.values().any(|row| &row.state.key() == key)
     }
 
     pub(super) fn presume_attached(&self, key: &SessionKey, attached: bool) {
@@ -1204,8 +1220,8 @@ impl TowerLink {
     }
 
     fn lost(&self) {
-        let was = self.mirrored.swap(false, Ordering::Relaxed);
         let mut rows = self.rows.lock().unwrap();
+        let was = self.mirrored.swap(false, Ordering::Relaxed);
         if was || !rows.is_empty() {
             rows.clear();
             self.dirty.store(true, Ordering::Relaxed);
@@ -1999,7 +2015,9 @@ mod tests {
     /// Its SSH stub serves Tower discovery, forwarding and plain-shell picker commands.
     #[tokio::test]
     async fn ssh_tower_owns_connections_and_reconnects_without_a_legacy_daemon() {
-        use crate::backend::{Backend, BindingPresence, ConnState, RemoteBackend, Transport};
+        use crate::backend::{
+            Backend, BindingPresence, BindingSource, ConnState, RemoteBackend, Transport,
+        };
 
         const CHILD: &str = "CM_TEST_TOWER_ONLY_SSH";
         if std::env::var_os(CHILD).is_none() {
@@ -2112,8 +2130,23 @@ esac
             Some(status.version.as_str())
         );
         assert!(backend.upgrade_offer().is_none());
+        let (source, _open) = backend.open_session_with_source(OpenSpec {
+            agent: crate::agent::AgentKind::Codex,
+            cwd: "~/work".into(),
+            resume: None,
+            worktree: None,
+        });
+        assert_eq!(source, BindingSource::Tower);
+        assert!(matches!(
+            backend.binding_presence(source, "ag-live"),
+            BindingPresence::Present(_)
+        ));
         assert_eq!(
-            backend.binding_presence("missing"),
+            backend.binding_presence(BindingSource::MiaoServer, "ag-live"),
+            BindingPresence::Unknown
+        );
+        assert_eq!(
+            backend.binding_presence(source, "missing"),
             BindingPresence::Missing
         );
         assert!(backend.attach_plan("old-pool", false).is_err());
@@ -2153,7 +2186,7 @@ esac
         })
         .await;
         assert_eq!(
-            backend.binding_presence("ag-live"),
+            backend.binding_presence(source, "ag-live"),
             BindingPresence::Unknown
         );
         tower.snapshots.add_permits(1);
@@ -2652,6 +2685,47 @@ esac
         assert_eq!(attached(), Some(true));
         push("ag-1", 14, 0, "idle");
         assert_eq!(attached(), Some(false));
+    }
+
+    #[test]
+    fn only_the_owning_backend_can_confirm_session_removal() {
+        use crate::backend::{ConnState, RemoteBackend, Transport};
+
+        let (remote, _, _) = RemoteBackend::build_with(
+            &Transport::LocalSocket(Default::default()),
+            HostId("desk".into()),
+            true,
+        );
+        let tower = remote.tower.as_ref().unwrap();
+        let legacy_key = SessionKey::from_launcher_pid(42);
+        let tower_key = SessionKey::from_launcher_pid(launcher_key("ag-1"));
+        remote.simulate_link_for_tests(ConnState::Connected, true);
+        assert!(
+            remote.reports_gone(&legacy_key),
+            "miao-server has an empty snapshot"
+        );
+        assert!(!remote.reports_gone(&tower_key), "Tower has never reported");
+
+        let mut since = HashMap::new();
+        let active = serde_json::from_value(record("ag-1", "working", "owned")).unwrap();
+        tower.apply(Event::Snapshot(vec![active]), &mut since);
+        remote.presume_dead(&tower_key);
+        assert!(
+            !remote.reports_gone(&tower_key),
+            "Tower still reports the hidden row"
+        );
+        remote.simulate_link_for_tests(ConnState::Disconnected, false);
+        assert!(
+            !remote.reports_gone(&legacy_key),
+            "the miao-server mirror is stale"
+        );
+        tower.apply(Event::Removed("ag-1".into()), &mut since);
+        assert!(remote.reports_gone(&tower_key), "Tower reported removal");
+        tower.lost();
+        assert!(
+            !remote.reports_gone(&tower_key),
+            "the Tower mirror is stale"
+        );
     }
 
     #[test]

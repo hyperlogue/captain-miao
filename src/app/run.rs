@@ -2051,12 +2051,12 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
     let ready = app.restart_ready.pop_front();
     let mut job = if let Some((mut job, result)) = ready {
         match result {
-            Ok((token, result, attach_id)) => {
+            Ok((replacement, result, attach_id)) => {
                 let window = result.window.clone();
                 if record_launch_window(
                     app,
                     job.spec.host.clone(),
-                    token.clone(),
+                    replacement.token.clone(),
                     result,
                     &attach_id,
                 ) && let Some(id) = window
@@ -2066,7 +2066,7 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
                     }
                     app.pending_focus_window = Some((id, Instant::now()));
                 }
-                job.replacement_token = Some(token);
+                job.replacement = Some(replacement);
                 job.reuse_replacement = true;
                 job
             }
@@ -2112,7 +2112,7 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
             restarts.finish(job, KillOutcome::Failed(format!("Unknown host {}", host.0)));
             return true;
         };
-        let open = backend.open_session_task(OpenSpec {
+        let (source, open) = backend.open_session_with_source(OpenSpec {
             agent,
             cwd: cwd.clone(),
             resume: Some((session_id, false)),
@@ -2132,7 +2132,8 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
                         result.window.is_some(),
                         "Restart failed: terminal returned no window id"
                     );
-                    Ok::<_, anyhow::Error>((token, result, launch.local_token))
+                    let replacement = super::restart::Replacement { source, token };
+                    Ok::<_, anyhow::Error>((replacement, result, launch.local_token))
                 }
                 .await
                 .map_err(|e| e.to_string());
@@ -2164,10 +2165,10 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
 }
 
 fn queue_restarts(app: &mut App, restarts: &mut super::restart::Restarts, specs: Vec<RestartSpec>) {
-    let count = restarts.enqueue(specs, |host, token| {
+    let count = restarts.enqueue(specs, |host, replacement| {
         app.backend_for(host)
             .map_or(crate::backend::BindingPresence::Unknown, |backend| {
-                backend.binding_presence(token)
+                backend.binding_presence(replacement.source, &replacement.token)
             })
     });
     app.set_status(
@@ -2621,10 +2622,10 @@ async fn drain_background_results(
         arm_settle_reload(settle_reload_at);
         redraw = true;
     }
-    inboxes.restarts.observe_failed(|host, token| {
+    inboxes.restarts.observe_failed(|host, replacement| {
         app.backend_for(host)
             .map_or(crate::backend::BindingPresence::Unknown, |backend| {
-                backend.binding_presence(token)
+                backend.binding_presence(replacement.source, &replacement.token)
             })
     });
     // Advance one replacement per frame; cleanup waits own no App borrow.
@@ -3997,7 +3998,7 @@ mod tests {
         .await
         .expect("waiting for refused restart cleanup");
         assert!(matches!(result.outcome, KillOutcome::Failed(_)));
-        assert!(result.job.replacement_token.is_none());
+        assert!(result.job.replacement.is_none());
         assert!(
             peer.is_empty(),
             "refused cleanup must never open a replacement"
