@@ -673,23 +673,26 @@ fn forget_recent_dir(cwd: &str, home: &str) -> bool {
     state::write_json_atomic(&state::recent_cwds_path(), &state::RecentCwds { cwds }).is_ok()
 }
 
-/// Directory completions for `prefix` on the local filesystem, as absolute paths
-/// with a trailing `/`, sorted. The completion rules the picker relies on: dirs
-/// only, skip dotfiles, prefix-match the basename. Returns absolute paths (not
-/// `~`-collapsed) so the caller can render them against whichever host's home.
+/// Return matching directory paths in sorted order with a trailing `/`.
+/// An explicit dot prefix includes hidden names. Directory symlinks keep
+/// their own names so the picker can continue completing through them.
 fn complete_dirs(prefix: &str) -> Vec<String> {
     let (parent, base) = split_for_completion(prefix);
     let Ok(entries) = std::fs::read_dir(&parent) else {
         return Vec::new();
     };
+    let show_hidden = base.starts_with('.');
+    let sep = if parent.ends_with('/') { "" } else { "/" };
     let mut matches: Vec<String> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| name.starts_with(&base) && !name.starts_with('.'))
-        .map(|name| {
-            let sep = if parent.ends_with('/') { "" } else { "/" };
-            format!("{parent}{sep}{name}/")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.starts_with(&base) || (!show_hidden && name.starts_with('.')) {
+                return None;
+            }
+            let kind = entry.file_type().ok()?;
+            let is_dir = kind.is_dir() || (kind.is_symlink() && entry.path().is_dir());
+            is_dir.then(|| format!("{parent}{sep}{name}/"))
         })
         .collect();
     matches.sort();
@@ -1578,6 +1581,27 @@ mod tests {
         assert_eq!(split_for_completion("/foo"), ("/".into(), "foo".into()));
         assert_eq!(split_for_completion("foo"), (".".into(), "foo".into()));
         assert_eq!(split_for_completion(""), (".".into(), "".into()));
+    }
+
+    #[test]
+    fn complete_path_matches_hidden_directories_and_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        std::fs::create_dir(root.join(".system")).unwrap();
+        std::fs::write(root.join(".system-file"), "").unwrap();
+        symlink(".system", root.join(".system-link")).unwrap();
+        symlink(".system-file", root.join(".system-file-link")).unwrap();
+        symlink("missing", root.join(".system-broken")).unwrap();
+        symlink(".system", root.join("visible-link")).unwrap();
+        let backend = LocalBackend::with_home(root.to_str().unwrap());
+
+        assert_eq!(
+            backend.complete_path("~/.sys"),
+            ["~/.system-link/", "~/.system/"]
+        );
+        assert_eq!(backend.complete_path("~/"), ["~/visible-link/"]);
     }
 
     #[test]
