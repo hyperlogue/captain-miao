@@ -1,7 +1,7 @@
 //! `Backend` is the dashboard's seam to *where sessions run and where their
 //! files live*. `Local` is in-process (the dashboard and the agents share one
-//! host); `Remote` reaches a `miao-server` over a (possibly
-//! ssh-forwarded) socket. Enum-dispatched to match `AgentKind`'s style: no
+//! host). `Remote` connects to Tower on opted-in SSH hosts and to `miao-server`
+//! on legacy or pooled-local hosts. Enum-dispatched to match `AgentKind`'s style: no
 //! dyn, no registry, just a `match` per operation.
 //!
 //! A backend owns *session lifecycle + objective facts on one host*: the live
@@ -58,12 +58,14 @@ mod codex_config;
 #[cfg(test)]
 mod connection_tests;
 pub(crate) mod forwards;
+mod host_queries;
 mod local_snapshot;
 mod provision;
 mod recovery;
 mod ssh;
-mod tower_remote;
-mod vcs;
+pub(crate) mod tower_clipboard;
+pub(crate) mod tower_remote;
+pub(crate) mod vcs;
 pub(crate) use provision::{ConsentPrompt, UpgradeOffer, set_consent_channel, upgrade_host_server};
 use provision::{Provisioning, UploadGate, incompatible_daemon_reason, resolve_remote_exe};
 pub(crate) use tower_remote::is_tower_key;
@@ -174,23 +176,10 @@ fn ssh_common_opts(ctl: &Path, extra: &[String]) -> Vec<String> {
 /// Both pipes are drained together because reading one to EOF first deadlocks
 /// the moment the other fills.
 async fn capped_output(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     cap: u64,
 ) -> std::io::Result<(std::process::ExitStatus, String, String)> {
-    async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, cap: u64) -> Vec<u8> {
-        use tokio::io::AsyncReadExt;
-        let Some(pipe) = pipe else {
-            return Vec::new();
-        };
-        let mut buf = Vec::new();
-        let _ = pipe.take(cap).read_to_end(&mut buf).await;
-        buf
-    }
-    let (out, err) = tokio::join!(
-        read_capped(child.stdout.take(), cap),
-        read_capped(child.stderr.take(), cap),
-    );
-    let status = child.wait().await?;
+    let (status, out, err) = capped_output_bytes(child, cap).await?;
     // Sanitized *here*, where the bytes arrive, rather than at each place they
     // are shown. This text goes on to at least four destinations — the
     // connection log, the `ConnState::Failed` reason, `tracing` (which writes
@@ -205,6 +194,29 @@ async fn capped_output(
         host_text_safe(&String::from_utf8_lossy(&out)),
         host_text_safe(&String::from_utf8_lossy(&err)),
     ))
+}
+
+/// Preserve field boundaries for protocols with binary framing.
+async fn capped_output_bytes(
+    mut child: tokio::process::Child,
+    cap: u64,
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+        pipe: Option<R>,
+        cap: u64,
+    ) -> std::io::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(pipe) = pipe {
+            pipe.take(cap).read_to_end(&mut buf).await?;
+        }
+        Ok(buf)
+    }
+    let (out, err) = tokio::try_join!(
+        read_capped(child.stdout.take(), cap),
+        read_capped(child.stderr.take(), cap),
+    )?;
+    Ok((child.wait().await?, out, err))
 }
 
 /// Ceiling on what we'll buffer from one remote command. The probe answers in
@@ -466,6 +478,14 @@ impl LocalChanges {
 }
 
 impl LocalHost {
+    pub(crate) fn recent_dirs(&self) -> Vec<String> {
+        self.inner.recent_dirs()
+    }
+
+    pub(crate) fn complete_path(&self, prefix: &str) -> Vec<String> {
+        self.inner.complete_path(prefix)
+    }
+
     fn watch_tower_if_present(&mut self) {
         if self.tower_watcher.is_none()
             && (crate::tower::enabled() || crate::tower::root().is_dir())
@@ -1027,7 +1047,7 @@ impl Backend {
                     .into_iter()
                     .find(|row| row.binding_token() == Some(token))
                     .map(|row| row.status);
-                if found.is_none() && !(legacy && tower) {
+                if found.is_none() && !(tower && (legacy || remote.ssh_tower().is_some())) {
                     return BindingPresence::Unknown;
                 }
                 found
@@ -1088,7 +1108,10 @@ impl Backend {
             Backend::Local(_) => false,
             Backend::Remote(b) => {
                 matches!(b.conn_state(), ConnState::Connecting | ConnState::Connected)
-                    && !b.mirrored.load(Ordering::Relaxed)
+                    && !b.ssh_tower().map_or_else(
+                        || b.mirrored.load(Ordering::Relaxed),
+                        |tower| tower.reported(),
+                    )
             }
         }
     }
@@ -1145,12 +1168,19 @@ impl Backend {
         }
     }
 
+    pub(crate) fn is_ssh_tower(&self) -> bool {
+        matches!(self, Backend::Remote(remote) if remote.ssh_tower().is_some())
+    }
+
     /// The daemon version this host reported at handshake, for the hosts panel.
     /// `None` for a local backend (it *is* this build) or before a handshake.
     pub(crate) fn daemon_version(&self) -> Option<String> {
         match self {
             Backend::Local(_) => None,
-            Backend::Remote(b) => b.server_version.lock().unwrap().clone(),
+            Backend::Remote(b) => match b.ssh_tower() {
+                Some(tower) => tower.version(),
+                None => b.server_version.lock().unwrap().clone(),
+            },
         }
     }
 
@@ -1163,6 +1193,7 @@ impl Backend {
     pub(crate) fn upgrade_offer(&self) -> Option<UpgradeOffer> {
         match self {
             Backend::Local(_) => None,
+            Backend::Remote(b) if b.ssh_tower().is_some() => None,
             Backend::Remote(b) => b.upgrade.lock().unwrap().clone(),
         }
     }
@@ -1174,7 +1205,10 @@ impl Backend {
     pub(crate) fn latency(&self) -> Option<Duration> {
         match self {
             Backend::Local(_) => None,
-            Backend::Remote(b) => *b.latency.lock().unwrap(),
+            Backend::Remote(b) => match b.ssh_tower() {
+                Some(link) => link.latency(),
+                None => *b.latency.lock().unwrap(),
+            },
         }
     }
 
@@ -1226,6 +1260,26 @@ impl Backend {
         }
         let backend = b.clone();
         tokio::spawn(async move {
+            if let Some(tower) = backend.ssh_tower() {
+                let result = tokio::time::timeout(
+                    timeout,
+                    tower.request("host.metrics", serde_json::json!({})),
+                )
+                .await;
+                let reading = result
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|v| serde_json::from_value::<tower_protocol::HostMetrics>(v).ok())
+                    .map(|m| HostVitals {
+                        cpu_percent: m.cpu_percent.map(|v| v as f32),
+                        mem_used_bytes: m.memory.used_bytes,
+                        mem_total_bytes: m.memory.total_bytes,
+                        disk_used_bytes: m.disk.used_bytes,
+                        disk_available_bytes: m.disk.available_bytes,
+                    });
+                backend.vitals.settle(reading);
+                return;
+            }
             let reply = backend
                 .request_within(timeout, |req_id| ClientFrame::GetVitals { req_id })
                 .await;
@@ -1497,6 +1551,12 @@ impl Backend {
             Backend::Remote(b) => Ok(AttachPlan {
                 argv: match b.tower.as_ref().filter(|tower| tower.owns(session_name)) {
                     Some(tower) => tower.attach_argv(session_name),
+                    None if b.ssh_tower().is_some() => {
+                        anyhow::bail!(
+                            "Tower on {} has not reported session {session_name}",
+                            b.host
+                        )
+                    }
                     None => attach_argv(
                         b.attach_target.as_deref(),
                         &b.ssh_options,
@@ -1553,17 +1613,6 @@ impl Backend {
         }
     }
 
-    /// This host's recent working dirs, host-canonical (§3 — no `$HOME` on the
-    /// wire, so what comes back is what the picker displays and submits). The
-    /// remote path blocks on a round-trip, so wrap async callers in
-    /// `block_in_place`.
-    pub(crate) fn recent_dirs(&self) -> Vec<String> {
-        match self {
-            Backend::Local(h) => h.inner.recent_dirs(),
-            Backend::Remote(b) => b.recent_dirs(),
-        }
-    }
-
     /// Drop `cwd` from this host's recent working dirs — the picker's `Ctrl-d`.
     ///
     /// **Fire-and-forget, unlike every other query here.** The caller has
@@ -1579,16 +1628,6 @@ impl Backend {
                 h.inner.forget_recent_cwd(cwd);
             }
             Backend::Remote(b) => b.forget_recent_dir(cwd),
-        }
-    }
-
-    /// Directory completions for `prefix` on this host's filesystem
-    /// (host-canonical, trailing `/`). Remote blocks — wrap in
-    /// `block_in_place`.
-    pub(crate) fn complete_path(&self, prefix: &str) -> Vec<String> {
-        match self {
-            Backend::Local(h) => h.inner.complete_path(prefix),
-            Backend::Remote(b) => b.complete_path(prefix),
         }
     }
 }
@@ -1621,7 +1660,7 @@ fn start_local_watcher(changes: Arc<LocalChanges>) -> Option<notify::Recommended
 }
 
 // =============================================================================
-// Remote backend (RPC to a `miao-server` over a socket)
+// Remote backend (host daemon RPC over a socket)
 // =============================================================================
 
 /// How a [`RemoteBackend`] reaches its server.
@@ -1632,19 +1671,16 @@ pub(crate) enum Transport {
     /// machine the dashboard runs on, so an attach needs no ssh and a `w` shell
     /// is opened in process. (It doubles as the manual-forward / test path.)
     LocalSocket(PathBuf),
-    /// Set up an ssh forward to `target`'s daemon and connect via `local_sock`:
-    /// ensure the daemon is running + learn its socket path (`daemon ensure`),
-    /// then run a forward-only `ssh -N -L <local_sock>:<remote_sock> target`
-    /// child (the tunnel, killed when this backend drops; the daemon persists).
+    /// Connect to the chosen host daemon over an SSH Unix socket forward.
+    /// `local_sock` serves the legacy daemon. Tower discovers and forwards its
+    /// own socket. Both daemons persist when the dashboard drops the tunnel.
     Ssh {
         target: String,
         local_sock: PathBuf,
         /// Connection arguments; user forwards have their own live manager.
         options: Vec<String>,
         forwards: Vec<crate::ssh_forward::Rule>,
-        /// Offer this host the dashboard machine's clipboard — one synthesized
-        /// `-R` alongside the user's own forwards. See
-        /// [`clipboard_forward`].
+        /// Offer the dashboard's clipboard through the selected backend.
         clipboard: bool,
         tower: bool,
     },
@@ -1903,10 +1939,14 @@ impl RemoteBackend {
         if fresh && matches!(transport, Transport::Ssh { .. }) {
             backend.log.info("fresh SSH connection requested by you");
         }
-        let task = tokio::spawn(connection_task(transport, shared, requests, fresh));
-        let _ = backend.connection_task.set(task.abort_handle());
-        if let Some(tower) = &backend.tower {
-            tower.start();
+        if let Some(tower) = backend.ssh_tower() {
+            tower.start_host(shared, backend.ssh_options.clone(), fresh);
+        } else {
+            let task = tokio::spawn(connection_task(transport, shared, requests, fresh));
+            let _ = backend.connection_task.set(task.abort_handle());
+            if let Some(tower) = &backend.tower {
+                tower.start();
+            }
         }
         backend
     }
@@ -2023,7 +2063,10 @@ impl RemoteBackend {
                 ..
             }
         )
-        .then(|| Arc::new(clipboard::Access::default()));
+        .then(|| Arc::new(clipboard::Access::default()))
+        .filter(
+            |_| !matches!(transport, Transport::Ssh { tower: true, .. } if crate::tower::enabled()),
+        );
         let transport_is_local = matches!(transport, Transport::LocalSocket(_));
         let mirror = Arc::new(Mutex::new(HashMap::new()));
         let presumed_attached = Arc::new(Mutex::new(HashMap::new()));
@@ -2054,11 +2097,17 @@ impl RemoteBackend {
         // Kept with the flag unset too, so sessions it once started stay
         // listed and operable; the link then never starts a daemon.
         let tower = match transport {
-            Transport::Ssh { target, tower, .. } => Some(tower_remote::TowerLink::new(
+            Transport::Ssh {
+                target,
+                tower,
+                clipboard,
+                ..
+            } => Some(tower_remote::TowerLink::new(
                 host.clone(),
                 target,
                 &ssh_options,
                 *tower && crate::tower::enabled(),
+                *clipboard,
                 dirty.clone(),
                 log.clone(),
             )),
@@ -2153,10 +2202,12 @@ impl RemoteBackend {
         &self,
         make: impl FnOnce(u64) -> ClientFrame,
     ) -> Option<(oneshot::Receiver<ServerFrame>, Instant)> {
-        if matches!(
-            self.conn_state(),
-            ConnState::Disconnected | ConnState::Failed(_)
-        ) {
+        if self.ssh_tower().is_some()
+            || matches!(
+                self.conn_state(),
+                ConnState::Disconnected | ConnState::Failed(_)
+            )
+        {
             return None;
         }
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
@@ -2259,6 +2310,9 @@ impl RemoteBackend {
 
     /// Every session the host reports, before the dashboard's presumptions.
     fn all_rows(&self) -> Vec<LauncherState> {
+        if let Some(tower) = self.ssh_tower() {
+            return tower.rows();
+        }
         let mut rows: Vec<_> = self.mirror.lock().unwrap().values().cloned().collect();
         if let Some(tower) = &self.tower {
             rows.extend(tower.rows());
@@ -2359,6 +2413,13 @@ impl RemoteBackend {
         (candidates, errors)
     }
 
+    /// The only daemon serving an opted-in SSH host.
+    pub(crate) fn ssh_tower(&self) -> Option<&Arc<tower_remote::TowerLink>> {
+        self.tower
+            .as_ref()
+            .filter(|link| link.enabled && self.attach_target.is_some())
+    }
+
     pub(crate) fn tower_enabled(&self) -> bool {
         self.tower.as_ref().is_some_and(|link| link.enabled)
     }
@@ -2418,6 +2479,13 @@ impl RemoteBackend {
         if let Some((tower, id)) = self.tower_session(key) {
             return tower.kill(&id).await;
         }
+        if self.ssh_tower().is_some() || tower_remote::is_tower_key(key) {
+            return if self.reports_gone(key) {
+                KillOutcome::AlreadyGone
+            } else {
+                KillOutcome::Unreachable
+            };
+        }
         let key = key.clone();
         let Some((reply, sent_at)) = self.enqueue(|req_id| ClientFrame::KillSession {
             req_id,
@@ -2452,7 +2520,7 @@ impl RemoteBackend {
     }
 
     pub(crate) async fn set_session_flags(&self, key: SessionKey, flags: SessionFlags) -> bool {
-        if tower_remote::is_tower_key(&key) {
+        if self.ssh_tower().is_some() || tower_remote::is_tower_key(&key) {
             return match self.tower_session(&key) {
                 Some((tower, id)) => tower.set_flags(&id, flags).await,
                 None => false,
@@ -2516,15 +2584,6 @@ impl RemoteBackend {
         }
     }
 
-    /// The remote host's recent dirs, host-canonical. Blocks on the round-trip;
-    /// empty if unreachable.
-    fn recent_dirs(&self) -> Vec<String> {
-        match self.request(|req_id| ClientFrame::ListRecentDirs { req_id }) {
-            Some(ServerFrame::RecentDirs { cwds, .. }) => cwds,
-            _ => Vec::new(),
-        }
-    }
-
     /// Ask the remote host to forget `cwd`. Returns at once: the round trip runs
     /// on a background task, because the caller is the UI thread mid-keystroke
     /// and the far end is across an ssh link. See [`Backend::forget_recent_dir`]
@@ -2534,43 +2593,12 @@ impl RemoteBackend {
         let cwd = cwd.to_string();
         tokio::spawn(async move {
             let host = backend.host.0.clone();
-            match backend
-                .request_within(FORGET_RECENT_DIR_TIMEOUT, |req_id| {
-                    ClientFrame::ForgetRecentDir { req_id, cwd }
-                })
-                .await
-            {
-                Some(ServerFrame::RecentDirForgotten { ok: true, .. }) => {}
-                Some(ServerFrame::RecentDirForgotten { ok: false, .. }) => {
-                    tracing::debug!("{host} had no such recent dir to forget");
-                }
-                // Unreachable, or a daemon too old to know the frame — it
-                // ignores what it can't decode, so the answer is silence and
-                // the deadline is what ends the wait. The entry is already off
-                // this dashboard's list and comes back on the next re-seed.
-                _ => tracing::debug!("{host} did not confirm forgetting a recent dir"),
+            match backend.forget_workdir(cwd).await {
+                Ok(true) => {}
+                Ok(false) => tracing::debug!("{host} had no such recent dir to forget"),
+                Err(err) => tracing::debug!("{host}: {err}"),
             }
         });
-    }
-
-    /// Directory completions on the remote fs. Blocks; empty if unreachable.
-    fn complete_path(&self, prefix: &str) -> Vec<String> {
-        let prefix = prefix.to_string();
-        match self.request(|req_id| ClientFrame::CompletePath { req_id, prefix }) {
-            Some(ServerFrame::PathCompletions { matches, .. }) => matches,
-            _ => Vec::new(),
-        }
-    }
-
-    /// Whether `path` is a directory on the remote fs. Blocks; `false` if
-    /// unreachable (the picker surfaces the disconnect separately).
-    #[cfg(test)]
-    fn dir_exists(&self, path: &str) -> bool {
-        let path = path.to_string();
-        matches!(
-            self.request(|req_id| ClientFrame::CheckDir { req_id, path }),
-            Some(ServerFrame::DirChecked { exists: true, .. })
-        )
     }
 }
 
@@ -3487,6 +3515,51 @@ struct SshLink<'a> {
     reconnect: &'a mut ssh::Reconnect,
 }
 
+/// Prepare the shared SSH master before either backend contacts its daemon.
+async fn prepare_ssh(
+    host: &HostId,
+    target: &str,
+    extra: &[String],
+    reconnect: &mut ssh::Reconnect,
+    log: &ConnLog,
+) -> Result<Vec<String>, String> {
+    let ctl = crate::state::ssh_control_path(target);
+    // ssh's ControlMaster won't create ControlPath's parent dir, and the first
+    // ssh below (the probe) already needs it — so ensure the short ssh-socket
+    // dir exists (0700, so another user can't hijack the control socket).
+    if let Some(dir) = ctl.parent()
+        && let Err(error) = ssh::prepare_socket_dir(dir)
+    {
+        let reason = format!("SSH socket directory is unsafe or inaccessible: {error}");
+        return Err(reason);
+    }
+    // Every ssh call below carries the host's connection options. Optional
+    // forwards are managed separately after the handshake.
+    let opts = ssh_common_opts(&ctl, extra);
+    reconnect.prepare(target, &opts, log).await?;
+    if !extra.is_empty() {
+        log.info(format!("connection options: {}", extra.join(" ")));
+    }
+    // Ahead of the probe, because the probe is what would otherwise re-join the
+    // stale master and make the new options inert — see
+    // [`changed_connection_options`]. Best-effort: a master that is already
+    // gone (or was never up) makes this a quiet no-op, and a failure only leaves
+    // us where we were.
+    if let Some(previous) = changed_connection_options(host, target, extra) {
+        log.info(
+            "connection options changed — retiring the shared ssh connection so they take effect",
+        );
+        let mut exit = detached("ssh");
+        exit.args(ssh_common_opts(&ctl, &previous))
+            .arg("-O")
+            .arg("exit")
+            .arg(target);
+        bounded_status(exit, MUX_CONTROL_TIMEOUT).await;
+    }
+
+    Ok(opts)
+}
+
 /// Stand up an ssh host: ensure the remote daemon is running (and learn its
 /// socket path) with `daemon ensure`, then spawn an `ssh -N` tunnel. The daemon is
 /// self-daemonizing and persistent, so it's fully decoupled from this child —
@@ -3512,45 +3585,14 @@ async fn setup_ssh(
         reconnect,
     } = link;
     let (extra, _) = split_connection_options(options);
-    let ctl = crate::state::ssh_control_path(target);
-    // ssh's ControlMaster won't create ControlPath's parent dir, and the first
-    // ssh below (the probe) already needs it — so ensure the short ssh-socket
-    // dir exists (0700, so another user can't hijack the control socket).
-    if let Some(dir) = ctl.parent()
-        && let Err(error) = ssh::prepare_socket_dir(dir)
-    {
-        let reason = format!("SSH socket directory is unsafe or inaccessible: {error}");
-        log.error(&reason);
-        *failure = Some(reason);
-        return None;
-    }
-    // Every ssh call below carries the host's connection options. Optional
-    // forwards are managed separately after the handshake.
-    let opts = ssh_common_opts(&ctl, &extra);
-    if let Err(reason) = reconnect.prepare(target, &opts, log).await {
-        log.error(&reason);
-        *failure = Some(reason);
-        return None;
-    }
-    if !options.is_empty() {
-        log.info(format!("connection options: {}", options.join(" ")));
-    }
-    // Ahead of the probe, because the probe is what would otherwise re-join the
-    // stale master and make the new options inert — see
-    // [`changed_connection_options`]. Best-effort: a master that is already
-    // gone (or was never up) makes this a quiet no-op, and a failure only leaves
-    // us where we were.
-    if let Some(previous) = changed_connection_options(prov.host, target, &extra) {
-        log.info(
-            "connection options changed — retiring the shared ssh connection so they take effect",
-        );
-        let mut exit = detached("ssh");
-        exit.args(ssh_common_opts(&ctl, &previous))
-            .arg("-O")
-            .arg("exit")
-            .arg(target);
-        bounded_status(exit, MUX_CONTROL_TIMEOUT).await;
-    }
+    let opts = match prepare_ssh(prov.host, target, &extra, reconnect, log).await {
+        Ok(opts) => opts,
+        Err(reason) => {
+            log.error(&reason);
+            *failure = Some(reason);
+            return None;
+        }
+    };
 
     // Probe the host, auto-provision our binary if it's missing/stale and our
     // build can run there (`docs/crate-split.md`), and resolve the command to
@@ -6240,6 +6282,7 @@ fi
             "example",
             &[],
             true,
+            false,
             Arc::default(),
             Arc::default(),
         ));
@@ -6440,20 +6483,16 @@ fi
             RemoteBackend::connect(Transport::LocalSocket(sock.clone()), HostId("mock".into()));
 
         // recent_dirs: the remote's list arrives host-canonical, with no home.
-        let cwds = tokio::task::block_in_place(|| backend.recent_dirs());
+        let cwds = backend.recent_workdirs().await.unwrap();
         assert_eq!(cwds, vec!["~/proj", "~/other"]);
 
         // complete_path: the prefix reaches the server and matches come back.
-        let matches = tokio::task::block_in_place(|| backend.complete_path("/home/u/a"));
+        let matches = backend.complete_workdir("/home/u/a".into()).await.unwrap();
         assert_eq!(matches, vec!["/home/u/aalpha/", "/home/u/aapple/"]);
 
         // dir_exists: true only for the path the mock recognizes.
-        assert!(tokio::task::block_in_place(
-            || backend.dir_exists("/home/u/proj")
-        ));
-        assert!(!tokio::task::block_in_place(
-            || backend.dir_exists("/home/u/nope")
-        ));
+        assert!(backend.check_workdir("/home/u/proj".into()).await.unwrap());
+        assert!(!backend.check_workdir("/home/u/nope".into()).await.unwrap());
 
         // forget_recent_dir: the delete lands on the *host's* list, so the next
         // read no longer serves it. Fire-and-forget, so the assertion has to
@@ -6461,7 +6500,7 @@ fi
         backend.forget_recent_dir("~/proj");
         let mut tries = 0;
         loop {
-            let cwds = tokio::task::block_in_place(|| backend.recent_dirs());
+            let cwds = backend.recent_workdirs().await.unwrap();
             if cwds == ["~/other"] {
                 break;
             }

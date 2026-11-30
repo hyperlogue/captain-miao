@@ -484,6 +484,11 @@ impl App {
                         None => Span::styled("n/a", dim),
                     };
                 }
+                if vitals.disk_percent().is_none()
+                    && let Some(bytes) = vitals.disk_available_bytes
+                {
+                    values[4] = Span::raw(format!("{}G free", bytes / (1024 * 1024 * 1024)));
+                }
                 if let Some(rtt) = backend.latency() {
                     values[5] = Span::raw(format!("{} ms", rtt.as_millis()));
                 }
@@ -748,7 +753,9 @@ impl App {
             let outdated = !row.disabled
                 && self
                     .backend_for(&host)
-                    .filter(|backend| backend.conn_state().is_connected())
+                    .filter(|backend| {
+                        backend.conn_state().is_connected() && !backend.is_ssh_tower()
+                    })
                     .and_then(|backend| backend.daemon_version())
                     .is_some_and(|version| {
                         super::format::version_is_older(&version, env!("CARGO_PKG_VERSION"))
@@ -891,10 +898,20 @@ impl App {
         if let Some(backend) = backend
             && let Some(version) = backend.daemon_version()
         {
-            field(&mut transport, "Server", format!("v{version}"));
+            field(
+                &mut transport,
+                if backend.is_ssh_tower() {
+                    "Tower"
+                } else {
+                    "Server"
+                },
+                format!("v{version}"),
+            );
             let update = match backend.upgrade_offer() {
                 Some(offer) => Some(format!("v{} available · u to upgrade", offer.version)),
-                None if super::format::version_is_older(&version, env!("CARGO_PKG_VERSION")) => {
+                None if !backend.is_ssh_tower()
+                    && super::format::version_is_older(&version, env!("CARGO_PKG_VERSION")) =>
+                {
                     Some(format!(
                         "Older than dashboard v{}",
                         env!("CARGO_PKG_VERSION")

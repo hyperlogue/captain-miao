@@ -22,7 +22,7 @@ impl Backend {
 
     pub(crate) fn poll_codex_config(&self) {
         let Self::Remote(remote) = self else { return };
-        if tokio::runtime::Handle::try_current().is_err() {
+        if remote.ssh_tower().is_some() || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
         let revision = {
@@ -72,6 +72,9 @@ impl Backend {
                 })
                 .await
                 .map_err(|e| e.to_string())?,
+                Some(remote) if remote.ssh_tower().is_some() => {
+                    Err("Tower manages this host’s Codex app-server settings".into())
+                }
                 Some(remote) => {
                     remote.codex_config.lock().unwrap().revision += 1;
                     let result = decode(

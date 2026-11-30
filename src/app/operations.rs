@@ -200,6 +200,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn recent_dirs_refresh_while_an_old_reply_is_pending() {
+        let mut app = App::new();
+        let host = HostId("reconnected-host".into());
+        let (remote, mut peer) = test_support::connected(host.clone());
+        app.backends.push(Backend::Remote(remote));
+        app.host_recent_dirs(&host);
+        let (ClientFrame::ListRecentDirs { req_id: old }, stale) = peer.recv().await else {
+            panic!("expected initial history request");
+        };
+        app.invalidate_recent_dirs(&host);
+        app.host_recent_dirs(&host);
+        let (ClientFrame::ListRecentDirs { req_id }, fresh) =
+            tokio::time::timeout(Duration::from_secs(5), peer.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected refreshed history request");
+        };
+        fresh
+            .send(ServerFrame::RecentDirs {
+                req_id,
+                cwds: vec!["~/project".into()],
+            })
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(app.poll_operations());
+        stale
+            .send(ServerFrame::RecentDirs {
+                req_id: old,
+                cwds: vec![],
+            })
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(app.poll_operations());
+        assert_eq!(app.recent_dirs_cache[&host], ["~/project"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn flag_writes_are_ordered_and_coalesce_to_the_latest_value() {
         let mut app = App::new();
         let host = HostId("slow-host".into());

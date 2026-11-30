@@ -2510,8 +2510,8 @@ impl App {
     /// direct-local backend — under pooled-localhost the list lives behind the
     /// daemon and is fetched through the per-host cache like any other host's.
     pub(super) fn load_recent_cwds(&mut self) {
-        if matches!(self.backends.first(), Some(Backend::Local(_))) {
-            self.recent_cwds = self.backends[0].recent_dirs();
+        if let Some(Backend::Local(local)) = self.backends.first() {
+            self.recent_cwds = local.recent_dirs();
         }
     }
 
@@ -2860,7 +2860,12 @@ impl App {
         for (identity, backend) in live_ids.iter().zip(&live) {
             if backend.is_some() {
                 let host = HostId(identity.label.clone());
-                self.recent_dirs_cache.remove(&host);
+                self.invalidate_recent_dirs(&host);
+                if matches!(self.picker.as_ref().map(|p| &p.kind), Some(PickerKind::Workdir {host: current, ..}) if current == &host)
+                {
+                    self.workdir_generation = self.workdir_generation.wrapping_add(1);
+                    self.workdir_completion = None;
+                }
                 self.resume_cache.remove(&host);
                 self.reconnect_epochs.remove(&host);
             }
@@ -3386,7 +3391,22 @@ impl App {
                 })
             })
             .collect();
-        self.window_bindings.retain_expected(&live_bindings);
+        let reconnecting: HashSet<_> = self
+            .backends
+            .iter()
+            .filter_map(|backend| {
+                if let Backend::Remote(remote) = backend
+                    && remote.ssh_tower().is_some()
+                    && !remote.tower_reported()
+                {
+                    return Some(backend.host_id());
+                }
+                None
+            })
+            .collect();
+        self.window_bindings.retain_expected(|binding| {
+            live_bindings.contains(binding) || reconnecting.contains(&binding.host)
+        });
         self.sweep_reconnected_hosts();
         // Bring a just-failed launch's held window to the foreground exactly
         // once — on the transition into `FailedToStart`. The run loop drains and
@@ -4201,6 +4221,12 @@ impl App {
             // Tower keeps its workers through a miao-server upgrade. Its own
             // subscription can also reconnect while miao-server stays online.
             let backend = self.backend_for(&s.host);
+            // Switching to Tower stops observing the legacy pool. Its running
+            // sessions and attachment windows still belong to their users.
+            if backend.is_some_and(Backend::is_ssh_tower) && !crate::backend::is_tower_key(&s.key())
+            {
+                continue;
+            }
             if crate::backend::is_tower_key(&s.key())
                 && (self.upgrading.contains(&s.host)
                     || matches!(backend, Some(Backend::Remote(remote)) if !remote.tower_reported()))
@@ -4270,6 +4296,7 @@ impl App {
     /// [`App::reap_departed_windows`]); on kitty it's just dropped (the held
     /// window stays as forensics).
     pub(super) fn seed_window_bindings(&mut self, entries: Vec<state::WindowBinding>) {
+        *self.last_bindings.borrow_mut() = Some(entries.clone());
         for b in entries {
             let host = HostId(b.host.clone());
             let alive = !host.is_local()
@@ -4333,6 +4360,26 @@ impl App {
                 })
             })
             .collect();
+        // A switch to Tower leaves legacy sessions running without a legacy
+        // subscription. Keep their bindings while the original windows live,
+        // so switching back (even after a dashboard restart) finds them.
+        if let Some(previous) = self.last_bindings.borrow().as_ref() {
+            entries.extend(
+                previous
+                    .iter()
+                    .filter(|b| {
+                        let host = HostId(b.host.clone());
+                        b.terminal == self.terminal_identity
+                            && self.backend_for(&host).is_some_and(Backend::is_ssh_tower)
+                            && !crate::backend::is_tower_key(&SessionKey::from_launcher_pid(
+                                b.launcher_pid,
+                            ))
+                            && self.window_bindings.window_for(&host, &b.token)
+                                == Some(&b.window_id)
+                    })
+                    .cloned(),
+            );
+        }
         entries.extend(self.foreign_bindings.iter().cloned());
         if self.last_bindings.borrow().as_ref() == Some(&entries) {
             return;
@@ -4882,6 +4929,16 @@ impl App {
             .collect();
         for (host, epoch) in epochs {
             let previous = self.reconnect_epochs.insert(host.clone(), epoch);
+            if previous.is_some_and(|old| epoch > old)
+                && self.backend_for(&host).is_some_and(Backend::is_ssh_tower)
+            {
+                // The replacement daemon may now offer shared launch history.
+                self.invalidate_recent_dirs(&host);
+                if matches!(self.picker.as_ref().map(|p| &p.kind), Some(PickerKind::Workdir {host: current, ..}) if current == &host)
+                {
+                    self.sync_workdir_picker_list();
+                }
+            }
             let targets = self.reattach_targets(&host, previous, epoch);
             self.pending_reattach
                 .extend(targets.into_iter().map(|t| (host.clone(), t)));
@@ -5973,10 +6030,10 @@ impl App {
         if let Some(cached) = self.recent_dirs_cache.get(host) {
             return cached.clone();
         }
-        let Some(Backend::Remote(remote)) = self.backend_for(host) else {
+        let Some(backend @ Backend::Remote(remote)) = self.backend_for(host) else {
             return Vec::new();
         };
-        if !self.backend_for(host).unwrap().conn_state().is_connected() {
+        if !backend.can_query_directories() {
             return Vec::new();
         }
         let remote = remote.clone();
@@ -5984,15 +6041,9 @@ impl App {
         let generation = self.recent_dirs_generation.get(host).copied().unwrap_or(0);
         let host = host.clone();
         self.start_operation(
-            format!("recent-dirs:{}", host.0),
+            format!("recent-dirs:{}:{generation}", host.0),
             format!("Loading directories…\n{}", host.0), None,
-            async move {
-                match remote.request_within(Duration::from_secs(30), |req_id|
-                    crate::protocol::ClientFrame::ListRecentDirs { req_id }).await {
-                    Some(crate::protocol::ServerFrame::RecentDirs { cwds, .. }) => Ok(cwds),
-                    _ => anyhow::bail!("Could not load directories: host did not respond"),
-                }
-            },
+            async move { remote.recent_workdirs().await },
             move |app, cwds| {
                 if !matches!(app.backend_for(&host), Some(Backend::Remote(current)) if std::sync::Arc::ptr_eq(current, &owner)) { return }
                 if app.recent_dirs_generation.get(&host).copied().unwrap_or(0) != generation { return }
@@ -6017,8 +6068,7 @@ impl App {
     }
 
     /// Record a launch's cwd into the recent list of the host it landed on. A
-    /// remote (or pooled) host records its own server-side inside
-    /// `open_in_pool`, so a mac path never pollutes a Linux box's list; only the
+    /// remote (or pooled) host records its own directory on session open. Only the
     /// direct-local list is ours to write. Either way the cached copy is stale.
     pub(super) fn record_launch_cwd(&mut self, host: &HostId, cwd: &str) {
         if self.is_direct_local(host) {
@@ -6027,9 +6077,7 @@ impl App {
         self.invalidate_recent_dirs(host);
     }
 
-    /// Invalidate a host's cached recent dirs — after a launch records a new
-    /// cwd there, which is the only thing that changes the list. The next
-    /// picker open re-seeds it.
+    /// Discard cached and pending lists when a host or its launch history changes.
     pub(super) fn invalidate_recent_dirs(&mut self, host: &HostId) {
         *self.recent_dirs_generation.entry(host.clone()).or_default() += 1;
         self.recent_dirs_cache.remove(host);
@@ -6044,7 +6092,7 @@ impl App {
         match backend {
             // In-process: no `block_in_place`, so it works outside a runtime too
             // (the unit tests call this directly).
-            Backend::Local(_) => backend.complete_path(prefix),
+            Backend::Local(local) => local.complete_path(prefix),
             Backend::Remote(_) => Vec::new(),
         }
     }
@@ -6100,7 +6148,11 @@ impl App {
             return;
         };
 
-        let key = payload.trim_end_matches('/').to_string();
+        let key = if payload == "/" {
+            payload
+        } else {
+            payload.trim_end_matches('/').to_string()
+        };
         if !self.forget_recent_dir_on_host(&host, &key) {
             return;
         }
@@ -6108,7 +6160,7 @@ impl App {
         if let Some(active) = self.picker.as_mut()
             && let PickerKind::Workdir { session_dir, .. } = &mut active.kind
             && session_dir.as_ref().is_some_and(|(session_host, cwd)| {
-                session_host == &host && cwd.trim_end_matches('/') == key
+                session_host == &host && cwd.trim_end_matches('/') == key.trim_end_matches('/')
             })
         {
             *session_dir = None;
@@ -6132,7 +6184,8 @@ impl App {
     fn forget_recent_dir_on_host(&mut self, host: &HostId, key: &str) -> bool {
         if self.is_direct_local(host) {
             let before = self.recent_cwds.len();
-            self.recent_cwds.retain(|c| c.trim_end_matches('/') != key);
+            self.recent_cwds
+                .retain(|c| c.trim_end_matches('/') != key.trim_end_matches('/'));
             if self.recent_cwds.len() == before {
                 return false;
             }
@@ -6147,15 +6200,13 @@ impl App {
         }
         backend.forget_recent_dir(key);
         if let Some(cached) = self.recent_dirs_cache.get_mut(host) {
-            cached.retain(|c| c.trim_end_matches('/') != key);
+            cached.retain(|c| c.trim_end_matches('/') != key.trim_end_matches('/'));
         }
         true
     }
 
-    /// Tab-complete the workdir picker's input against the *selected host's*
-    /// filesystem (local in-process, remote over RPC). If the current text is
-    /// still one of our cached candidates, cycle to the next; otherwise re-seed
-    /// from the current prefix. No-op if no picker is active.
+    /// Tab-complete on the selected host's filesystem. Repeated Tab cycles
+    /// through cached matches until the input changes.
     pub(super) fn complete_workdir_in_picker(&mut self) {
         let Some(active) = self.picker.as_ref() else {
             return;
@@ -6207,25 +6258,15 @@ impl App {
         }
         if let Some(Backend::Remote(remote)) = self.backend_for(&host) {
             let remote = remote.clone();
+            let owner = remote.clone();
             let prefix = current.clone();
             self.start_operation(
                 format!("complete:{}:{current}", host.0),
                 format!("Completing directory…\n{}: {current}", host.0),
                 None,
-                async move {
-                    match remote
-                        .request_within(Duration::from_secs(30), |req_id| {
-                            crate::protocol::ClientFrame::CompletePath { req_id, prefix }
-                        })
-                        .await
-                    {
-                        Some(crate::protocol::ServerFrame::PathCompletions { matches, .. }) => {
-                            Ok(matches)
-                        }
-                        _ => anyhow::bail!("Could not complete directory: host did not respond"),
-                    }
-                },
-                move |app, matches: Vec<String>| {
+                async move { remote.complete_workdir(prefix).await },
+                move |app, matches| {
+                    if !matches!(app.backend_for(&host), Some(Backend::Remote(current)) if std::sync::Arc::ptr_eq(current, &owner)) { return }
                     app.apply_workdir_completion(&host, &current, matches);
                 },
             );

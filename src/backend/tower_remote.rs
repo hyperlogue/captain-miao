@@ -17,15 +17,15 @@
 //! (see [`DEPLOY_REL`]). The socket's path comes from the daemon's report, or
 //! for a daemon that predates it, from the login shell's environment.
 //!
-//! `miao-server` keeps serving everything else for the host: its sessions
-//! (marked for a restart), resume candidates, directory queries, vitals and
-//! VCS. Rows from both are merged by [`super::RemoteBackend`].
+//! On opted-in SSH hosts, Tower is the sole daemon. Its subscription supplies
+//! host readiness and reconnect events. Pooled localhost and SSH hosts using
+//! the legacy backend can also follow an existing Tower alongside their pool.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
@@ -54,10 +54,16 @@ const RETRY_DORMANT: Duration = Duration::from_secs(600);
 
 /// How a link reaches its host's shell.
 enum Via {
-    /// `ssh target`, sharing the connection `miao-server` uses.
+    /// The host's shared SSH connection.
     Ssh { target: String, opts: Vec<String> },
     /// `/bin/sh` on this machine: pooled-localhost.
     Local,
+}
+
+struct HostSshSetup {
+    options: Vec<String>,
+    reconnect: super::ssh::Reconnect,
+    prepared: bool,
 }
 
 /// One host's Tower: its live sessions, and how to reach its CLI.
@@ -65,6 +71,7 @@ pub(crate) struct TowerLink {
     pub(super) enabled: bool,
     host: HostId,
     via: Via,
+    clipboard: Option<super::tower_clipboard::Grant>,
     /// Live sessions by Tower id.
     rows: Mutex<HashMap<String, TowerRow>>,
     /// Shared with the host's row filter. An exit or new reservation settles
@@ -76,6 +83,10 @@ pub(crate) struct TowerLink {
     log: Arc<ConnLog>,
     task: OnceLock<tokio::task::AbortHandle>,
     stopped: AtomicBool,
+    /// Present only when Tower owns the SSH host's connection lifecycle.
+    ssh_setup: OnceLock<tokio::sync::Mutex<HostSshSetup>>,
+    version: Mutex<Option<String>>,
+    capabilities: Mutex<Vec<String>>,
     /// The build whose deploy last failed, and when, so a host that refuses
     /// it is not sent tens of megabytes on every reconnect.
     refused: Mutex<Option<(String, Instant)>>,
@@ -91,6 +102,8 @@ pub(crate) struct TowerLink {
     #[cfg(test)]
     probe_socket: OnceLock<PathBuf>,
     generation: AtomicU64,
+    // A reply from a retired endpoint may complete after its replacement.
+    latency: Mutex<(u64, Option<Duration>)>,
     next_row_lifetime: AtomicU64,
 }
 
@@ -114,6 +127,23 @@ struct Endpoint {
     /// The `-N` child that asked for the forward; see
     /// [`super::forward_unix_socket`].
     _forward: Option<tokio::process::Child>,
+    _owner: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// A retired link can still be cancelling its SSH forward as its replacement
+/// starts. Hold the pathname until cancellation completes so retirement cannot
+/// unlink the replacement's socket.
+fn forward_owner(local: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    type SocketOwners = HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>;
+    static OWNERS: LazyLock<Mutex<SocketOwners>> = LazyLock::new(Mutex::default);
+    let mut owners = OWNERS.lock().unwrap();
+    if let Some(owner) = owners.get(local).and_then(Weak::upgrade) {
+        return owner;
+    }
+    owners.retain(|_, owner| owner.strong_count() > 0);
+    let owner = Arc::new(tokio::sync::Mutex::new(()));
+    owners.insert(local.to_owned(), Arc::downgrade(&owner));
+    owner
 }
 
 /// Why a CLI call failed. `unreachable` means the command may never have
@@ -121,10 +151,12 @@ struct Endpoint {
 #[derive(Debug)]
 struct Failure {
     unreachable: bool,
-    /// Structured details for a call the daemon refused.
+    /// Structured details for a request refused by the daemon or its negotiated capabilities.
     data: Option<tower_protocol::ErrorData>,
     message: String,
 }
+
+impl std::error::Error for Failure {}
 
 impl Failure {
     fn call(method: &str, error: Error) -> Self {
@@ -176,6 +208,7 @@ impl TowerLink {
         target: &str,
         ssh_options: &[String],
         enabled: bool,
+        clipboard: bool,
         dirty: Arc<AtomicBool>,
         log: Arc<ConnLog>,
     ) -> Arc<Self> {
@@ -186,6 +219,7 @@ impl TowerLink {
                 opts: ssh_common_opts(&state::ssh_control_path(target), ssh_options),
             },
             enabled,
+            clipboard,
             dirty,
             log,
         )
@@ -193,13 +227,14 @@ impl TowerLink {
 
     /// The link for this machine's own Tower, under pooled-localhost.
     pub(crate) fn local(host: HostId, dirty: Arc<AtomicBool>, log: Arc<ConnLog>) -> Arc<Self> {
-        Self::with(host, Via::Local, crate::tower::enabled(), dirty, log)
+        Self::with(host, Via::Local, crate::tower::enabled(), false, dirty, log)
     }
 
     fn with(
         host: HostId,
         via: Via,
         enabled: bool,
+        clipboard: bool,
         dirty: Arc<AtomicBool>,
         log: Arc<ConnLog>,
     ) -> Arc<Self> {
@@ -207,6 +242,7 @@ impl TowerLink {
             enabled,
             host,
             via,
+            clipboard: (enabled && clipboard).then(Default::default),
             rows: Mutex::default(),
             presumed_dead: Arc::default(),
             mirrored: AtomicBool::new(false),
@@ -215,6 +251,9 @@ impl TowerLink {
             task: OnceLock::new(),
             stopped: AtomicBool::new(false),
             refused: Mutex::default(),
+            ssh_setup: OnceLock::new(),
+            version: Mutex::default(),
+            capabilities: Mutex::default(),
             cli: Mutex::default(),
             preparing: tokio::sync::Mutex::default(),
             socket: Mutex::default(),
@@ -222,6 +261,7 @@ impl TowerLink {
             #[cfg(test)]
             probe_socket: OnceLock::new(),
             generation: AtomicU64::new(0),
+            latency: Mutex::default(),
             next_row_lifetime: AtomicU64::new(0),
         })
     }
@@ -232,6 +272,58 @@ impl TowerLink {
         let _ = self.task.set(task.abort_handle());
     }
 
+    /// Own an SSH host using Tower as its sole source of host and session state.
+    pub(super) fn start_host(
+        self: &Arc<Self>,
+        shared: super::ConnectionShared,
+        options: Vec<String>,
+        fresh: bool,
+    ) {
+        let _ = self.ssh_setup.set(tokio::sync::Mutex::new(HostSshSetup {
+            options,
+            reconnect: super::ssh::Reconnect::new(fresh),
+            prepared: false,
+        }));
+        let task = tokio::spawn(follow_host(self.clone(), shared));
+        let _ = self.task.set(task.abort_handle());
+    }
+
+    pub(crate) fn version(&self) -> Option<String> {
+        self.version.lock().unwrap().clone()
+    }
+
+    pub(crate) fn supports(&self, capability: &str) -> bool {
+        self.capabilities
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == capability)
+    }
+
+    /// A host operation on the same negotiated connection as the subscription.
+    pub(crate) async fn request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.ready().await.map_err(anyhow::Error::msg)?;
+        self.rpc(method, params).await.map_err(|failure| {
+            let message = format!("{method} on {}: {failure}", self.host);
+            anyhow::Error::new(failure).context(message)
+        })
+    }
+
+    pub(super) fn error_code(error: &anyhow::Error) -> Option<&str> {
+        Some(
+            error
+                .downcast_ref::<Failure>()?
+                .data
+                .as_ref()?
+                .code
+                .as_str(),
+        )
+    }
+
     pub(crate) fn stop(self: &Arc<Self>) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -239,6 +331,11 @@ impl TowerLink {
         if let Some(task) = self.task.get() {
             task.abort();
         }
+        if let Some(grant) = &self.clipboard {
+            grant.retire();
+        }
+        self.forget();
+        self.lost();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let link = self.clone();
             runtime.spawn(async move {
@@ -259,6 +356,10 @@ impl TowerLink {
 
     /// Whether the host's sessions are known: the stream is up and has
     /// delivered its snapshot.
+    pub(super) fn latency(&self) -> Option<Duration> {
+        self.latency.lock().unwrap().1
+    }
+
     pub(crate) fn reported(&self) -> bool {
         self.mirrored.load(Ordering::Relaxed)
     }
@@ -307,6 +408,16 @@ impl TowerLink {
         let command = remote_command(self.cli().as_deref(), &cli_args(&["attach", id]));
         match &self.via {
             Via::Ssh { target, opts } => {
+                if let Some(grant) = &self.clipboard
+                    && self.supports("clipboard.images.v1")
+                {
+                    match grant.argv(&self.host, id, target, opts) {
+                        Ok(argv) => return argv,
+                        Err(error) => self
+                            .log
+                            .error(format!("Tower clipboard unavailable: {error}")),
+                    }
+                }
                 let mut argv = vec!["ssh".to_string(), "-t".to_string()];
                 argv.extend(opts.iter().cloned());
                 argv.extend([target.clone(), command]);
@@ -522,11 +633,54 @@ impl TowerLink {
                 }
                 Err(failure) => return Err(failure),
             };
+            let required = match method {
+                "host.recent_dirs" | "host.record_recent_dir" | "host.forget_recent_dir" => {
+                    Some(tower_protocol::HOST_RECENT_DIRS_CAPABILITY)
+                }
+                "conversation.list" if params.get("mode").is_some_and(|mode| !mode.is_null()) => {
+                    Some(tower_protocol::ConversationListParams::MODE_CAPABILITY)
+                }
+                "checkout.resolve" => Some(tower_protocol::CHECKOUT_RESOLVE_CAPABILITY),
+                "vcs.prepare" | "vcs.execute"
+                    if params.pointer("/auth/kind").and_then(|v| v.as_str())
+                        == Some("ssh_agent") =>
+                {
+                    Some("vcs.ssh-agent.v1")
+                }
+                _ => None,
+            };
+            if let Some(capability) = required
+                && !connection
+                    .capabilities()
+                    .iter()
+                    .any(|name| name == capability)
+            {
+                return Err(Failure {
+                    data: Some(tower_protocol::ErrorData {
+                        code: "unsupported_capability".into(),
+                        details: Default::default(),
+                    }),
+                    ..Failure::other(format!(
+                        "Tower on {} does not support {capability}; upgrade Tower to use {method}",
+                        self.host
+                    ))
+                });
+            }
             // Hold the connection through the call: the follower releasing
             // this endpoint (a lagged subscription, say) must not cut off a
             // request already on a healthy socket.
+            let started = Instant::now();
             match connection.handle().call(method, &params).await {
                 Ok(result) => {
+                    if method == "host.metrics" {
+                        let mut sample = self.latency.lock().unwrap();
+                        if sample.0 != generation {
+                            return Err(Failure::unreachable(
+                                "Tower metrics came from a retired connection",
+                            ));
+                        }
+                        sample.1 = Some(started.elapsed());
+                    }
                     return serde_json::to_value(result).map_err(|e| {
                         Failure::other(format!("`{method}` answered unreadably: {e}"))
                     });
@@ -558,6 +712,7 @@ impl TowerLink {
         }
         match Connection::connect_at(&endpoint.local, Default::default()).await {
             Ok(connection) => {
+                *self.capabilities.lock().unwrap() = connection.capabilities().to_vec();
                 let connection = Arc::new(connection);
                 endpoint.connection = Some(connection.clone());
                 Ok((endpoint.generation, connection))
@@ -576,10 +731,11 @@ impl TowerLink {
 
     async fn open_endpoint(&self) -> Result<Endpoint, Failure> {
         let remote = self.socket_path().await.map_err(Failure::unreachable)?;
-        let (local, forward) = match &self.via {
-            Via::Local => (PathBuf::from(&remote), None),
+        let (local, forward, owner) = match &self.via {
+            Via::Local => (PathBuf::from(&remote), None, None),
             Via::Ssh { target, opts } => {
                 let local = state::tower_forward_sock(&self.host.0);
+                let owner = forward_owner(&local).lock_owned().await;
                 let forward =
                     super::forward_unix_socket(opts, target, &local, &remote, "tower-forward")
                         .await
@@ -591,16 +747,18 @@ impl TowerLink {
                     }
                     tokio::time::sleep(delay).await;
                 }
-                (local, Some(forward))
+                (local, Some(forward), Some(owner))
             }
         };
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.latency.lock().unwrap() = (generation, None);
         Ok(Endpoint {
             connection: None,
             local,
             remote,
             generation,
             _forward: forward,
+            _owner: owner,
         })
     }
 
@@ -617,7 +775,9 @@ impl TowerLink {
     // Keep the slot locked through cancellation: every generation forwards
     // onto the same local path, so an old cancel must finish before rebinding.
     async fn clear_endpoint(&self, slot: &mut Option<Endpoint>) {
+        *self.latency.lock().unwrap() = (0, None);
         self.socket.lock().unwrap().take();
+        self.capabilities.lock().unwrap().clear();
         if let Some(mut endpoint) = slot.take() {
             endpoint.connection.take();
             let cancel = self.cancel(&endpoint);
@@ -664,9 +824,13 @@ impl TowerLink {
     /// it starts the one beside its own binary. Returns the CLI to use.
     pub(crate) async fn ready(&self) -> Result<String, String> {
         let _preparing = self.preparing.lock().await;
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("Tower link has stopped".into());
+        }
         if let Some(cli) = self.cli() {
             return Ok(cli);
         }
+        self.prepare_host_ssh(false).await?;
         let cli = self.prepare().await?;
         self.log.info(format!("using Tower through {cli}"));
         *self.cli.lock().unwrap() = Some(cli.clone());
@@ -676,6 +840,30 @@ impl TowerLink {
     /// Forget the CLI [`Self::ready`] settled, so the next call looks again.
     fn forget(&self) {
         self.cli.lock().unwrap().take();
+        self.version.lock().unwrap().take();
+    }
+
+    /// A picker opened on a cold host must honor the same socket permissions,
+    /// changed options and pending master reset as the first Tower connection.
+    async fn prepare_host_ssh(&self, initial_only: bool) -> Result<(), String> {
+        if let (Some(setup), Via::Ssh { target, .. }) = (self.ssh_setup.get(), &self.via) {
+            let mut setup = setup.lock().await;
+            if !initial_only || !setup.prepared {
+                let HostSshSetup {
+                    options, reconnect, ..
+                } = &mut *setup;
+                super::prepare_ssh(&self.host, target, options, reconnect, &self.log).await?;
+                setup.prepared = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn picker_shell_command(&self, line: String) -> anyhow::Result<Command> {
+        self.prepare_host_ssh(true)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(self.shell_command(line))
     }
 
     async fn prepare(&self) -> Result<String, String> {
@@ -755,6 +943,7 @@ impl TowerLink {
         if let Some(socket) = &info.socket {
             *self.socket.lock().unwrap() = Some(socket.clone());
         }
+        *self.version.lock().unwrap() = Some(info.version.clone());
         Ok(info)
     }
 
@@ -1339,17 +1528,118 @@ async fn follow(link: std::sync::Weak<TowerLink>) {
     }
 }
 
+/// Drive the dashboard's connection state from Tower's actual subscription.
+async fn follow_host(link: Arc<TowerLink>, shared: super::ConnectionShared) {
+    use super::{ConnState, forwards, recovery};
+
+    let _forwards = forwards::Lifetime(shared.forwards.clone());
+    let mut recovery_events = recovery::subscribe(true);
+    let mut backoff = RETRY_INITIAL;
+    let mut was_connected = false;
+    let store = |state| {
+        *shared.conn.lock().unwrap() = state;
+        shared.dirty.store(true, Ordering::Relaxed);
+    };
+    loop {
+        if matches!(*shared.conn.lock().unwrap(), ConnState::Disconnected) {
+            store(ConnState::Connecting);
+        }
+        let mut connected_at = None;
+        let mut forward_setup = tokio::task::JoinSet::new();
+        let mut wake_retry = false;
+        let result = async {
+            link.ready().await?;
+            let (generation, connection) =
+                link.connection().await.map_err(|failure| failure.message)?;
+            let serving = follow_events(&link, &connection, || {
+                if was_connected {
+                    shared.reconnect_epoch.fetch_add(1, Ordering::Relaxed);
+                }
+                was_connected = true;
+                connected_at = Some(Instant::now());
+                shared.recovery_active.store(false, Ordering::Relaxed);
+                shared.log.info("connected to Tower");
+                store(ConnState::Connected);
+                if let Some(manager) = shared.forwards.clone() {
+                    forward_setup.spawn(async move { manager.connected().await });
+                }
+            });
+            let outcome = recovery::watch_connection(
+                serving,
+                &mut recovery_events,
+                &shared.recovery_active,
+                || async {
+                    let handle = connection.handle();
+                    matches!(
+                        tokio::time::timeout(
+                            recovery::PROBE_TIMEOUT,
+                            handle.call("daemon.info", &serde_json::json!({}))
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    )
+                },
+            )
+            .await;
+            drop(connection);
+            link.release(generation).await;
+            match outcome {
+                recovery::Outcome::Finished(result) => result,
+                recovery::Outcome::EndedDuringProbe(result) => {
+                    wake_retry = true;
+                    result
+                }
+                recovery::Outcome::Stalled => {
+                    wake_retry = true;
+                    Err("wake/network check failed".into())
+                }
+            }
+        }
+        .await;
+        link.forget();
+        link.lost();
+        *shared.latency.lock().unwrap() = None;
+        shared.vitals.invalidate();
+        let reason = result
+            .err()
+            .unwrap_or_else(|| "the event stream ended".into());
+        shared.log.error(format!("Tower: {reason}"));
+        store(if connected_at.is_some() {
+            ConnState::Disconnected
+        } else {
+            ConnState::Failed(format!("Tower: {reason}"))
+        });
+        forward_setup.shutdown().await;
+        if let Some(manager) = &shared.forwards {
+            manager.disconnected().await;
+        }
+        if connected_at.is_some_and(|start| start.elapsed() >= HEALTHY) {
+            backoff = RETRY_INITIAL;
+        }
+        if wake_retry || recovery::retry_delay(backoff, &mut recovery_events).await {
+            shared.recovery_active.store(true, Ordering::Relaxed);
+            backoff = RETRY_INITIAL;
+        } else {
+            backoff = (backoff * 2).min(RETRY_MAX);
+        }
+    }
+}
+
 /// Subscribe to the host's session records and fold them into the rows
 /// until the connection fails.
 async fn follow_once(link: &TowerLink) -> Result<(), String> {
     let (generation, connection) = link.connection().await.map_err(|failure| failure.message)?;
-    let result = follow_events(link, &connection).await;
+    let result = follow_events(link, &connection, || {}).await;
     drop(connection);
     link.release(generation).await;
     result
 }
 
-async fn follow_events(link: &TowerLink, connection: &Connection) -> Result<(), String> {
+async fn follow_events(
+    link: &TowerLink,
+    connection: &Connection,
+    connected: impl FnOnce(),
+) -> Result<(), String> {
     let (subscribed, mut events) = connection
         .subscribe(&tower_protocol::SubscribeParams {
             topics: vec!["agents".into()],
@@ -1359,6 +1649,7 @@ async fn follow_events(link: &TowerLink, connection: &Connection) -> Result<(), 
         .map_err(|error| format!("subscribing failed: {error}"))?;
     let mut since = HashMap::new();
     link.apply(Event::Snapshot(subscribed.agents), &mut since);
+    connected();
     loop {
         let notification = events
             .next()
@@ -1529,6 +1820,7 @@ mod tests {
                 HostId("desk".into()),
                 Via::Local,
                 false,
+                false,
                 Arc::default(),
                 Arc::default(),
             );
@@ -1555,6 +1847,343 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn ssh_tower_vitals_and_reviewed_git_share_only_the_tower_socket() {
+        use super::super::{Backend, RemoteBackend, Transport, VitalsView, vcs::Prepared};
+        use serde_json::json;
+        let tower = MockTower::start(vec![], vec![], &[]);
+        let checkout = json!({"id":"checkout_1","path":"~/proj","system":"git","branch":"main","head":"ab12",
+            "dirty":true,"conflicts":false,"locked":false,"prunable":false,"available":true,
+            "tracking_ref":"origin/main","ahead":2,"behind":0,"observed_at":1,"revision":1});
+        let plan = json!({"plan_id":"reviewed-id","checkout_id":"checkout_1","operation":"push","state":"prepared",
+            "review":{"remote":"example:repo","branch":"refs/heads/main","target":"ab12"}});
+        let mut done = plan.clone();
+        done["state"] = json!("completed");
+        tower.replies.lock().unwrap().extend([
+            ("hello", json!({"result":{"protocol_version":tower_protocol::PROTOCOL_VERSION,
+                "capabilities":[tower_protocol::CHECKOUT_RESOLVE_CAPABILITY]}})),
+            ("checkout.resolve", json!({"result":checkout})),
+            ("vcs.prepare", json!({"result":plan})), ("vcs.execute",json!({"result":done})),
+            ("host.metrics",json!({"result":{"sampled_at":1,"cpu_percent":3.5,
+                "memory":{"used_bytes":3,"total_bytes":4},"disk":{"used_bytes":20,"available_bytes":80}}})),
+        ]);
+        let (mut remote, _, mut legacy) = RemoteBackend::build(
+            &Transport::Ssh {
+                target: "fixture.invalid".into(),
+                local_sock: PathBuf::new(),
+                options: vec!["-F".into(), "/dev/null".into(), "-oForwardAgent=no".into()],
+                forwards: vec![],
+                clipboard: false,
+                tower: true,
+            },
+            HostId("fixture".into()),
+        );
+        let mut link = tower.link();
+        Arc::get_mut(&mut link).unwrap().enabled = true;
+        Arc::get_mut(&mut remote).unwrap().tower = Some(link);
+        let timeout = Duration::from_secs(3);
+        let cwd = "~/proj/subdir".to_string();
+        let snap = remote
+            .vcs_status_within(timeout, cwd.clone(), true)
+            .await
+            .unwrap();
+        assert!(snap.dirty);
+        assert_eq!(snap.ahead, 2);
+        assert_eq!(snap.upstream.as_deref(), Some("origin/main"));
+        let Prepared::Tower(p) = remote.prepare_push_within(timeout, cwd).await.unwrap() else {
+            panic!("legacy plan")
+        };
+        assert_eq!(p.target, "ab12");
+        assert_eq!(tower.calls("vcs.execute"), 0);
+        assert_eq!(
+            remote.execute_tower_vcs(timeout, p).await.unwrap(),
+            "Git push completed"
+        );
+        let execute = tower
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c["method"] == "vcs.execute")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            execute["params"],
+            json!({"plan_id":"reviewed-id","auth":{"kind":"host"}})
+        );
+        *remote.conn.lock().unwrap() = super::super::ConnState::Connected;
+        let backend = Backend::Remote(remote);
+        backend.poll_vitals_paced(Duration::ZERO, timeout);
+        until("Tower host metrics", || {
+            matches!(backend.vitals(), Some(VitalsView::Reading(_)))
+        })
+        .await;
+        let Some(VitalsView::Reading(v)) = backend.vitals() else {
+            unreachable!()
+        };
+        assert_eq!(v.cpu_percent, Some(3.5));
+        assert_eq!(v.mem_percent(), Some(75.0));
+        assert_eq!(v.disk_percent(), Some(20.0));
+        assert!(backend.latency().is_some());
+        let Backend::Remote(b) = &backend else {
+            unreachable!()
+        };
+        let link = b.ssh_tower().unwrap();
+        link.release(link.generation.load(Ordering::Relaxed)).await;
+        assert!(backend.latency().is_none());
+        assert!(legacy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn tower_history_uses_per_harness_limits_and_only_app_server_codex() {
+        use crate::agent::AgentKind;
+        use serde_json::json;
+
+        let tower = MockTower::start(vec![], vec![], &[]);
+        let row = |harness, id, updated_at| {
+            json!({
+                "protocol": "terminal", "harness": harness, "native_session_id": id,
+                "cwd": "~/project", "updated_at": updated_at, "fork": true,
+                "display_name": "title", "first_prompt": "seed", "git_branch": "main"
+            })
+        };
+        tower.replies.lock().unwrap().extend([
+            ("hello", json!({"result":{
+                "protocol_version": tower_protocol::PROTOCOL_VERSION,
+                "capabilities": [tower_protocol::ConversationListParams::MODE_CAPABILITY,
+                                 tower_protocol::ConversationListParams::DETAILS_CAPABILITY]
+            }})),
+            ("conversation.list", json!({"result": {
+                "conversations":[row("codex", "thread", 3000), row("claude-code", "chat", 2000)],
+                "errors":[], "truncated":false
+            }}))
+        ]);
+        let (rows, errors) = tower.link().resume_candidates(3).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].agent, rows[0].session_id.as_str()),
+            (AgentKind::Codex, "thread")
+        );
+        assert_eq!(
+            (rows[1].agent, rows[1].session_id.as_str()),
+            (AgentKind::Claude, "chat")
+        );
+        assert_eq!(
+            rows[0].mtime,
+            std::time::UNIX_EPOCH + Duration::from_secs(3)
+        );
+        assert_eq!(rows[1].first_prompt.as_deref(), Some("seed"));
+        assert_eq!(rows[1].git_branch.as_deref(), Some("main"));
+        let calls = tower.calls.lock().unwrap();
+        for &agent in AgentKind::ALL {
+            let harness = crate::tower::harness(agent).unwrap();
+            let query = calls
+                .iter()
+                .find(|r| {
+                    r["method"] == "conversation.list" && r["params"]["harness"] == harness.id()
+                })
+                .unwrap();
+            assert_eq!(
+                query["params"]["mode"].as_str(),
+                (agent == AgentKind::Codex).then_some("app-server")
+            );
+            assert_eq!(query["params"]["limit"], 3);
+            assert_eq!(query["params"]["include_details"], true);
+        }
+    }
+
+    /// Exercise the dashboard's actual SSH backend in a child with private roots.
+    /// Its SSH stub serves Tower discovery, forwarding and plain-shell picker commands.
+    #[tokio::test]
+    async fn ssh_tower_owns_connections_and_reconnects_without_a_legacy_daemon() {
+        use crate::backend::{Backend, BindingPresence, ConnState, RemoteBackend, Transport};
+
+        const CHILD: &str = "CM_TEST_TOWER_ONLY_SSH";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::Builder::new()
+                .prefix("cm-tower-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let bin = dir.path().join("bin");
+            executable(
+                &bin.join("ssh"),
+                r#"
+printf '%s\n' "$*" >> "$HOME/ssh.log"
+case " $* " in
+  *miao-server*) echo legacy >> "$HOME/unexpected"; exit 99;;
+  *' -O cancel '*) exit 0;;
+  *' -N '*)
+    for arg; do
+      if [ "$prev" = "-L" ]; then ln -s "${arg#*:}" "${arg%%:*}" || exit 1; fi
+      prev="$arg"
+    done
+    exit 0;;
+  *'echo platform='*) printf 'platform=fixture\nhome=%s\ncli=/fixture/tower-cli\ndaemon=1\ntower_socket=%s/socket\n' "$HOME" "$HOME";;
+  *tower-cli*status*) cat "$HOME/status";;
+  *' true ') exit 0;;
+  *' fixture /bin/sh -c '*' complete '|*' fixture /bin/sh -c '*' check ')
+    for cmd; do :; done
+    exec /bin/sh -c "$cmd";;
+  *) echo unexpected >> "$HOME/unexpected"; exit 89;;
+esac
+"#,
+            );
+            let mut paths = vec![bin];
+            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "backend::tower_remote::tests::ssh_tower_owns_connections_and_reconnects_without_a_legacy_daemon", "--nocapture"])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("PATH", std::env::join_paths(paths).unwrap())
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path().join("config"))
+                .env("XDG_STATE_HOME", dir.path().join("state"))
+                .env("XDG_RUNTIME_DIR", dir.path().join("run"))
+                .env(crate::tower::FLAG, "1")
+                .kill_on_drop(true)
+                .output().await.unwrap();
+            assert!(
+                child.status.success(),
+                "isolated Tower-only SSH failed:\n{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let tower = MockTower::start(vec![record("ag-live", "idle", "owned")], vec![], &[]);
+        std::os::unix::fs::symlink(&tower.socket, home.join("socket")).unwrap();
+        let mut status = info(tower_protocol::PROTOCOL_VERSION.major);
+        status.socket = Some(home.join("socket").to_string_lossy().into_owned());
+        std::fs::write(home.join("status"), serde_json::to_vec(&status).unwrap()).unwrap();
+        tower
+            .snapshots
+            .forget_permits(tower.snapshots.available_permits());
+        let remote = RemoteBackend::connect(
+            Transport::Ssh {
+                target: "fixture".into(),
+                local_sock: home.join("legacy.sock"),
+                options: vec![],
+                forwards: vec![],
+                clipboard: false,
+                tower: true,
+            },
+            HostId("fixture".into()),
+        );
+        let backend = Backend::Remote(remote.clone());
+        let link = remote.ssh_tower().unwrap();
+        until("Tower subscription request", || {
+            tower.calls("subscribe") == 1
+        })
+        .await;
+        assert!(backend.awaiting_sessions());
+        assert!(!remote.conn_state().is_connected());
+        assert!(
+            backend.can_query_directories(),
+            "a cold Tower connection accepts picker input"
+        );
+        // This Tower advertises no picker capabilities and its first snapshot
+        // is still pending. Both filesystem queries go straight over SSH.
+        std::fs::create_dir(home.join(".system-config")).unwrap();
+        assert_eq!(
+            remote.complete_workdir("~/.sys".into()).await.unwrap(),
+            ["~/.system-config/"]
+        );
+        assert!(
+            remote
+                .check_workdir("~/.system-config".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(tower.calls("host.complete_path"), 0);
+        assert_eq!(tower.calls("host.check_dir"), 0);
+        tower.snapshots.add_permits(1);
+        until("Tower snapshot connecting the host", || {
+            remote.conn_state().is_connected()
+        })
+        .await;
+        assert!(!backend.awaiting_sessions());
+        assert_eq!(
+            backend.daemon_version().as_deref(),
+            Some(status.version.as_str())
+        );
+        assert!(backend.upgrade_offer().is_none());
+        assert_eq!(
+            backend.binding_presence("missing"),
+            BindingPresence::Missing
+        );
+        assert!(backend.attach_plan("old-pool", false).is_err());
+        assert!(
+            backend
+                .attach_plan("ag-live", false)
+                .unwrap()
+                .argv
+                .last()
+                .unwrap()
+                .contains("tower-cli")
+        );
+        assert!(!home.join("legacy.sock").exists());
+
+        assert!(remote.recent_workdirs().await.unwrap().is_empty());
+        assert!(
+            link.request(
+                "conversation.list",
+                serde_json::json!({"mode":"app-server"})
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(tower.calls("host.recent_dirs"), 0);
+        assert_eq!(tower.calls("conversation.list"), 0);
+        tower.replies.lock().unwrap().insert("hello", serde_json::json!({"result":{
+            "protocol_version":tower_protocol::PROTOCOL_VERSION, "capabilities":[tower_protocol::HOST_RECENT_DIRS_CAPABILITY]
+        }}));
+        tower
+            .snapshots
+            .forget_permits(tower.snapshots.available_permits());
+        link.request("fixture.close_after_reply", serde_json::json!({}))
+            .await
+            .unwrap();
+        until("a fresh subscription after loss", || {
+            tower.calls("subscribe") == 2
+        })
+        .await;
+        assert_eq!(
+            backend.binding_presence("ag-live"),
+            BindingPresence::Unknown
+        );
+        tower.snapshots.add_permits(1);
+        until("reconnect epoch after the new snapshot", || {
+            remote.reconnect_epoch() == 1
+        })
+        .await;
+        tower.replies.lock().unwrap().insert(
+            "host.recent_dirs",
+            serde_json::json!({"result":{"cwds":["~/project"]}}),
+        );
+        assert_eq!(remote.recent_workdirs().await.unwrap(), ["~/project"]);
+        assert_eq!(tower.calls("host.recent_dirs"), 1);
+
+        remote.retire();
+        assert_eq!(remote.conn_state(), ConnState::Disconnected);
+        assert!(
+            link.request("daemon.info", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        until("forward retirement", || {
+            !state::tower_forward_sock("fixture").exists()
+        })
+        .await;
+        assert!(
+            !home.join("unexpected").exists(),
+            "{}",
+            std::fs::read_to_string(home.join("ssh.log")).unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1983,6 +2612,7 @@ mod tests {
             HostId("box".into()),
             "box",
             &[],
+            false,
             false,
             Arc::default(),
             Arc::default(),

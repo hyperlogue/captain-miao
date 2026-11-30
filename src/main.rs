@@ -174,6 +174,17 @@ enum ClipboardAction {
     /// died, even to a SIGKILL. Run by hand from a terminal it therefore lives
     /// until Ctrl-D; run with stdin on `/dev/null` it exits at once.
     Serve,
+    #[command(hide = true)]
+    TowerRead { grant: std::path::PathBuf },
+    #[command(hide = true)]
+    TowerAttach {
+        tower_socket: std::path::PathBuf,
+        grant: std::path::PathBuf,
+        id: String,
+        target: String,
+        #[arg(last = true, allow_hyphen_values = true)]
+        ssh_options: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -191,15 +202,35 @@ fn main() -> Result<()> {
     // one thread every task is polled there, which is the whole reason the server
     // is a separate process. A multi-thread runtime would silently throw that
     // away. (Its accept loop also never spawns — see `clipboard::serve`.)
-    if let Some(Commands::Clipboard {
-        action: ClipboardAction::Serve,
-    }) = &cli.command
-    {
+    if let Some(Commands::Clipboard { action }) = &cli.command {
         cm_core::logging::init_stderr_tracing("clipboard");
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(cm_core::clipboard::serve::run());
+            .block_on(async {
+                match action {
+                    ClipboardAction::Serve => cm_core::clipboard::serve::run().await,
+                    ClipboardAction::TowerRead { grant } => {
+                        backend::tower_clipboard::read(grant).await
+                    }
+                    ClipboardAction::TowerAttach {
+                        tower_socket,
+                        grant,
+                        id,
+                        target,
+                        ssh_options,
+                    } => {
+                        backend::tower_clipboard::attach(
+                            tower_socket,
+                            grant,
+                            id,
+                            target,
+                            ssh_options,
+                        )
+                        .await
+                    }
+                }
+            });
     }
 
     // The dashboard is entirely async (the TUI, or a launcher/hook/focus). Build

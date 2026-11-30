@@ -1,7 +1,10 @@
 //! Short-lived SSH agent access for Git, independent of the host's shared master.
 
 use super::*;
+
+mod tower;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+pub(crate) use tower::Prepared;
 
 // A session channel makes sshd create its agent socket. Keeping stdin open
 // holds that socket for exactly one RPC, including network Git preparation.
@@ -14,6 +17,12 @@ impl RemoteBackend {
         cwd: String,
         refresh_remote: bool,
     ) -> Option<cm_core::vcs::VcsSnapshot> {
+        if let Some(tower) = self.ssh_tower() {
+            return tokio::time::timeout(within, tower::status(tower, &cwd))
+                .await
+                .ok()
+                .flatten();
+        }
         let started = Instant::now();
         let reply = self
             .vcs_request_within(within, refresh_remote, |req_id, ssh_auth_sock| {
@@ -55,18 +64,32 @@ impl RemoteBackend {
         &self,
         within: Duration,
         cwd: String,
-    ) -> Result<Box<cm_core::vcs::PreparedVcsPush>, String> {
+    ) -> Result<Prepared<cm_core::vcs::PreparedVcsPush>, String> {
+        if let Some(link) = self.ssh_tower() {
+            return self
+                .tower_git(within, |socket| tower::prepare(link, cwd, "push", socket))
+                .await
+                .map(Prepared::Tower);
+        }
         let plan = prepared_reply(self.prepare_vcs_within(within, cwd, true).await)?;
-        plan.into_prepared_push().map(Box::new)
+        plan.into_prepared_push()
+            .map(|p| Prepared::Legacy(Box::new(p)))
     }
 
     pub(crate) async fn prepare_pull_within(
         &self,
         within: Duration,
         cwd: String,
-    ) -> Result<Box<cm_core::vcs::PreparedVcsPull>, String> {
+    ) -> Result<Prepared<cm_core::vcs::PreparedVcsPull>, String> {
+        if let Some(link) = self.ssh_tower() {
+            return self
+                .tower_git(within, |socket| tower::prepare(link, cwd, "pull", socket))
+                .await
+                .map(Prepared::Tower);
+        }
         let plan = prepared_reply(self.prepare_vcs_within(within, cwd, false).await)?;
-        plan.into_prepared_pull().map(Box::new)
+        plan.into_prepared_pull()
+            .map(|p| Prepared::Legacy(Box::new(p)))
     }
 
     pub(crate) async fn execute_push_within(
@@ -137,9 +160,33 @@ impl RemoteBackend {
         };
         // Resolve each request so ssh_config edits take effect without a host
         // reconnect. Disabled forwarding needs no additional network hop.
-        let options = ssh::session_options(&self.ssh_options, false);
         let started = Instant::now();
-        let session = tokio::time::timeout(within, async {
+        let session = self.git_agent(target, within).await?;
+        // Configuration, connection setup and the RPC share one deadline.
+        // Cancellation drops and kills whichever SSH child is active.
+        let remaining = within.saturating_sub(started.elapsed());
+        let Some(mut session) = session else {
+            return Ok(self.request_within(remaining, |id| make(id, None)).await);
+        };
+        self.log.info("SSH agent forwarding opened for Git");
+        let reply = if remaining.is_zero() {
+            None
+        } else {
+            self.request_during_agent_session(remaining, &mut session, make)
+                .await
+        };
+        session.close().await;
+        self.log.info("SSH agent forwarding closed after Git");
+        Ok(reply)
+    }
+
+    async fn git_agent(
+        &self,
+        target: &str,
+        within: Duration,
+    ) -> Result<Option<AgentSession>, String> {
+        let options = ssh::session_options(&self.ssh_options, false);
+        tokio::time::timeout(within, async {
             if !agent_forwarding_may_be_enabled(target, &options).await? {
                 return Ok::<_, String>(None);
             }
@@ -161,23 +208,42 @@ impl RemoteBackend {
         })
         .await
         .unwrap_or_else(|_| Err("Git's SSH agent connection timed out".into()))
-        .inspect_err(|error| self.log.error(error))?;
-        // Configuration, connection setup and the RPC share one deadline.
-        // Cancellation drops and kills whichever SSH child is active.
-        let remaining = within.saturating_sub(started.elapsed());
-        let Some(mut session) = session else {
-            return Ok(self.request_within(remaining, |id| make(id, None)).await);
-        };
-        self.log.info("SSH agent forwarding opened for Git");
-        let reply = if remaining.is_zero() {
-            None
-        } else {
-            self.request_during_agent_session(remaining, &mut session, make)
-                .await
-        };
-        session.close().await;
-        self.log.info("SSH agent forwarding closed after Git");
-        Ok(reply)
+        .inspect_err(|error| self.log.error(error))
+    }
+
+    async fn tower_git<T, Fut>(
+        &self,
+        within: Duration,
+        call: impl FnOnce(Option<String>) -> Fut,
+    ) -> Result<T, String>
+    where
+        Fut: Future<Output = Result<T, String>>,
+    {
+        tokio::time::timeout(within, async {
+            let target = self.attach_target.as_deref().ok_or("missing SSH target")?;
+            let Some(mut session) = self.git_agent(target, within).await? else {
+                return call(None).await;
+            };
+            let socket = session.socket.clone();
+            let result = tokio::select! {
+                result = call(socket) => result,
+                _ = session.child.wait() => Err("Git’s SSH agent connection ended; verify the operation before retrying".into()),
+            };
+            session.close().await;
+            result
+        }).await.map_err(|_| "Tower Git request timed out; verify the operation before retrying".to_string())?
+    }
+
+    pub(crate) async fn execute_tower_vcs(
+        &self,
+        within: Duration,
+        plan: tower::Plan,
+    ) -> Result<String, String> {
+        let link = self
+            .ssh_tower()
+            .ok_or("The host backend changed; prepare the operation again")?;
+        self.tower_git(within, |socket| tower::execute(link, plan, socket))
+            .await
     }
 
     async fn request_during_agent_session(
@@ -188,7 +254,10 @@ impl RemoteBackend {
     ) -> Option<ServerFrame> {
         // The RPC still goes to the persistent daemon: confirmed plans retain
         // its instance identity, and its environment never acquires the agent.
-        let socket = session.socket.clone();
+        let socket = session
+            .socket
+            .as_ref()
+            .map(|socket| cm_core::paths::collapse_home(socket, &session.home));
         tokio::select! {
             reply = self.request_within(within, |id| make(id, socket)) => reply,
             _ = session.child.wait() => {
@@ -268,6 +337,7 @@ struct AgentSession {
     // Child::wait closes child.stdin. Keep this separately while monitoring it.
     stdin: Option<tokio::process::ChildStdin>,
     socket: Option<String>,
+    home: String,
 }
 
 impl AgentSession {
@@ -302,7 +372,8 @@ impl AgentSession {
         Ok(Self {
             child,
             stdin,
-            socket: (!socket.is_empty()).then(|| cm_core::paths::collapse_home(socket, home)),
+            socket: (!socket.is_empty()).then(|| socket.to_owned()),
+            home: home.into(),
         })
     }
 

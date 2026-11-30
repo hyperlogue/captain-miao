@@ -252,8 +252,8 @@ Tower's explicit startup status.
 SSH hosts default to the built-in launcher. To use Tower on an SSH host, edit
 that host in the hosts panel, toggle **Tower integration** with Space, and
 press Enter to save. With the environment flag on, new and restarted sessions
-on that host use its Tower daemon. With
-`[launcher] pooled = true`, this machine's new sessions also run under its own
+on that host use its Tower daemon. With `[launcher] pooled = true`, this
+machine's new sessions also run under its own
 Tower daemon, so a machine used both as a desktop and as an SSH host shows the
 same Tower sessions to its own dashboard and to remote ones. Embedded Tower
 sessions started without pooling are not listed in pooled mode. Before
@@ -261,13 +261,25 @@ launching there, Miao finds a working `tower-cli` on the host (login shell
 `PATH`, then `~/.cache/captain-miao/tower/`). A daemon already running is used
 when it speaks this Miao's Tower protocol. When none runs, a `miao` built with
 `cargo xtask dist --tower` uploads the Tower it carries to
-`~/.cache/captain-miao/tower/` and starts its daemon, detached; that daemon
-starts its own terminal pool. Any other state, such as an incompatible daemon,
-fails the launch with a message and is left to you. Miao then talks to the
-daemon over one forwarded socket for live session updates and commands. `miao-server`
-still serves the rest of the host (resume list, directory picker, vitals, VCS),
-and its sessions show `↻`. A remote Tower session's window runs
-`tower-cli attach`.
+`~/.cache/captain-miao/tower/` and starts its daemon in the background. Tower
+starts its own terminal pool. The hosts panel reports Tower’s connection and
+version. If Tower is unavailable, the host shows the connection error and
+retries.
+
+On an opted-in SSH host, Tower replaces `miao-server` for the session list,
+resume history, host metrics and Git operations. Tower can also supply recently
+used working directories. For Tab completion and the directory check before
+launch, Miao runs shell commands over its existing SSH connection. Typing
+`~/.sys` and pressing Tab matches hidden directories in the remote home.
+Shell work tabs and configured port forwards reuse the same SSH connection.
+Enable clipboard sharing on the host to paste local images into an attached
+Tower terminal on a daemon that advertises image clipboard support.
+Existing sessions in the host’s built-in pool keep running. Switch the host
+back to the built-in launcher to see and manage them again.
+
+Git status uses the host’s local tracking refs. Before pushing, Miao shows
+the destination and exact commit Tower will push. Tower blocks pulls into a
+checkout while an active session is using it.
 
 Codex sessions on a Tower daemon always use **app-server**, including resumes
 and forks. The hosts panel shows **app-server (Tower)**. The resume picker uses
@@ -281,11 +293,9 @@ worker. If another launcher registered the conversation, Miao shows its Tower
 ID and status. For Codex, Tower reports the session mode. The detail panel
 shows connection status as unavailable when Tower supplies no health report.
 
-Trying Tower changes nothing about sessions already running: they are only
-marked, never stopped or restarted unless you ask. Unset the variable to return
-to the built-in launcher and `miao-server`. Those sessions are then unmarked and
-work as before; sessions still on Tower, local or remote, stay listed, marked
-and controllable. Without the variable, Miao never starts a Tower daemon.
+Turning off Tower integration restores the built-in launcher. Miao can still
+observe and attach to existing Tower sessions while their daemon is running.
+Starting a Tower daemon requires enabling the integration.
 
 ## License
 

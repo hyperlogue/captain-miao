@@ -85,7 +85,7 @@ fn codex_threads(
                 .filter(|rows| rows.len() <= 100)
                 .ok_or(codex_service::Error::Protocol)?;
             for row in rows {
-                let Some(c) = runtime::codex_candidate(row, endpoint) else {
+                let Some(c) = runtime::codex_candidate_with_details(row, endpoint, true) else {
                     continue;
                 };
                 if !threads.insert(c.native.id.clone()) {
@@ -96,8 +96,8 @@ fn codex_threads(
                     session_id: c.native.id,
                     cwd: c.cwd,
                     custom_title: c.title,
-                    first_prompt: picker_text(&row["preview"]),
-                    git_branch: picker_text(&row["gitInfo"]["branch"]),
+                    first_prompt: c.first_prompt,
+                    git_branch: c.git_branch,
                     mtime: UNIX_EPOCH + Duration::from_millis(c.updated_at),
                 });
                 if candidates.len() == limit.min(4096) {
@@ -117,15 +117,6 @@ fn codex_threads(
         Ok(candidates)
     })
     .map_err(|e| anyhow!("{} (Tower app-server)", e.message))
-}
-
-// Tower and Miao both keep up to 200 characters of Codex history titles.
-// Use the same budget for the other text shown and searched in the picker.
-fn picker_text(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(200).collect())
 }
 
 #[cfg(test)]

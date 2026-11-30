@@ -796,9 +796,8 @@ impl App {
         (!self.search_input.is_empty()).then(|| self.search_input.text().to_string())
     }
 
-    /// Whether `path` is a directory on `host`. Local uses the injected
-    /// `dir_exists` (real fs in production, a stub in tests); remote makes a
-    /// blocking RPC to the host's server (`false` if unreachable).
+    /// Synchronous check for the direct-local picker before the runtime starts.
+    /// The interactive picker schedules validation on the selected host.
     fn host_dir_exists(&self, host: &HostId, path: &str) -> bool {
         let Some(backend) = self.backend_for(host) else {
             return false;
@@ -875,20 +874,29 @@ impl App {
         // expands it — both for the existence checks below and for the launch.
         // Nothing on this side needs to know any machine's `$HOME`.
 
-        // Fast-fail a not-fully-connected remote BEFORE any blocking RPC: the
-        // checks go over the wire and `request()` would queue (freezing the TUI on
-        // `block_in_place`) through the whole connect attempt. Show "unreachable"
-        // and keep the picker open, rather than "not a directory" (misleading — we
-        // just can't reach it).
         if !self
             .backend_for(&host)
-            .is_some_and(|b| b.conn_state().is_connected())
+            .is_some_and(crate::backend::Backend::can_query_directories)
         {
             return Err(format!("{} unreachable", host.0));
         }
         if cwd.is_empty() {
             return Err("Choose a directory before launching".into());
         }
+        // The SSH Tower picker resolves relative queries against the host's
+        // home. Pass the same directory to session.open, which requires a
+        // host-canonical path.
+        let cwd = if self
+            .backend_for(&host)
+            .is_some_and(crate::backend::Backend::is_ssh_tower)
+            && cwd != "~"
+            && !cwd.starts_with("~/")
+            && !cwd.starts_with('/')
+        {
+            format!("~/{cwd}")
+        } else {
+            cwd
+        };
         if self.persistence.is_some()
             || matches!(
                 self.backend_for(&host),

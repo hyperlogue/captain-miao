@@ -140,3 +140,49 @@ fn a_tower_launch_tracks_its_agent_and_stops_on_request() {
         "an ended session leaves no record for the dashboard to list"
     );
 }
+
+#[tokio::test]
+async fn tower_clipboard_reader_serves_only_the_requested_image_from_its_grant() {
+    use cm_core::clipboard::{Format, Request, Response};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let grant = dir.path().join("grant.sock");
+    let listener = tokio::net::UnixListener::bind(&grant).unwrap();
+    let reader = |format| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_miao"));
+        c.args(["clipboard", "tower-read"])
+            .arg(&grant)
+            .env("TOWER_CLIPBOARD_FORMAT", format)
+            .kill_on_drop(true);
+        c
+    };
+    assert!(
+        !reader("text/plain")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line, Request::Image(Format::Png).to_wire());
+        let mut image = Response::Image(Format::Png).to_wire().into_bytes();
+        image.extend_from_slice(b"5\nimage0\n");
+        stream.get_mut().write_all(&image).await.unwrap();
+    };
+    let mut command = reader("image/png");
+    let (out, ()) = tokio::time::timeout(WATCHDOG, async { tokio::join!(command.output(), serve) })
+        .await
+        .expect("waiting for the Tower image reader and grant");
+    let out = out.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"image");
+}

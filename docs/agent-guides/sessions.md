@@ -76,11 +76,9 @@ Tower locally. SSH hosts also require the per-host Tower toggle in `hosts.json`.
 owns the local side and the record-to-row mapping both sides use;
 `src/backend/tower_remote.rs` owns the remote side.
 
-- The older launcher, its hooks and `miao-server` stay in place and unchanged.
-  Both launchers' sessions are always listed, stopped and flagged; the flag
-  only selects the launcher for new sessions. Rows on the other one, and
-  remote rows while Tower is selected, get `needs_restart`; the dashboard
-  stamps it, like `host`.
+- Direct-local and pooled-localhost retain their mixed session lists. On SSH,
+  enabling Tower selects it for the whole host. Switching ownership preserves
+  existing workers and panes. Re-enable the built-in backend to manage its workers.
 - A window does not inherit the dashboard's environment. The launch argv
   carries `--tower`, so the flag need only be set where the dashboard starts.
 - Tower calls this binary as `hook <harness> <event>` and `__agent env`.
@@ -100,11 +98,10 @@ owns the local side and the record-to-row mapping both sides use;
   the login shell, so it shares one daemon with dashboards reaching this
   machine over SSH. Embedded Tower sessions started
   in direct-local mode are not listed there. Other socket hosts get no link.
-- On an SSH host, `RemoteBackend` holds a `TowerLink` beside its
-  `miao-server` connection. It forwards the Tower daemon's socket over the
-  shared ssh master (`forward_unix_socket`, as `miao-server`'s is, onto
-  `state::tower_forward_sock`) and speaks Tower's protocol there through
-  `tower-client`. One connection carries the `agents` subscription and session
+- On an opted-in SSH host, `RemoteBackend` runs a `TowerLink` as its
+  connection task. The shared SSH master forwards the Tower daemon's socket to
+  `state::tower_forward_sock`. Tower's subscription supplies the connected state,
+  reconnect epoch and session mirror. One connection carries the subscription and host
   calls. A daemon predating `requests.concurrent.v1` pauses events during a call.
   Miao retries an unsent request once. If a sent request loses its reply,
   Miao can repeat an agent lookup, kill, tag patch or attention clear.
@@ -112,7 +109,10 @@ owns the local side and the record-to-row mapping both sides use;
   A plain resume that receives `already_managed` looks up the returned Tower ID
   with `agent.get`. A matching, attachable Tower terminal can reuse its window.
   A call timeout leaves the connection usable. Connection loss
-  releases that generation's forward and socket path. The window runs `tower-cli attach`.
+  releases that generation's forward and socket path. A window ordinarily runs
+  `tower-cli attach` over SSH. With clipboard sharing enabled on a capable
+  daemon, the local terminal client uses a forwarded pool socket and a
+  per-attachment clipboard grant. Retiring the host revokes the local relay.
 - The socket path comes from the daemon's `daemon status` report (`socket`),
   or, for a daemon that predates it and for hosts where Tower is disabled,
   from the probe: the login shell's `TOWER_SOCKET`, else
@@ -129,19 +129,23 @@ owns the local side and the record-to-row mapping both sides use;
   build is deployed if `current` is another, its daemon is started with
   `run --detach` from the login shell, and the link waits for it. Any other
   state is an error for the user to resolve, never a restart.
-- miao talks to Tower only through the daemon's RPC and ignores the terminal
-  pool: the daemon starts the `tower-terminal-pool` beside its own binary
-  when a session first needs it, so a deployed daemon runs its own pool.
+- Tower starts its companion terminal pool when a session first needs it.
 - Builds are never replaced in place: each lives in a directory named by its
   digest, and the deploy removes only builds no process runs from. A failed
   build is not re-sent for five minutes. Every CLI call passes `--no-start`
   and socket connections never start a daemon, so only `ready` starts Tower;
   a lost event stream makes it look again.
 - Daemon-backed Codex opens explicitly request app-server, including resume
-  and fork. `miao-server` serves the picker. Both peers set `tower_codex` on
-  the inventory exchange, and the server queries the endpoint in the execution
-  host's Tower configuration. Direct-local Tower reads Miao's Codex settings.
-  The server also serves directory queries, vitals, Miao Codex config and VCS.
+  and fork. An SSH Tower host queries `conversation.list` per harness, passing
+  `mode: "app-server"` for Codex. Tower owns its endpoint and the history it
+  returns. On pooled-localhost the Miao server still serves the picker using
+  the `tower_codex` inventory flag. Direct-local Tower reads Miao's settings.
+- On SSH Tower hosts, run filesystem completion and pre-launch directory checks
+  over the shared SSH connection. Tower validates the cwd again on session open.
+  Tower hosts advertising `host.recent-dirs.v1` also supply shared launch history.
+  A picker with no history still accepts typed paths and Tab completion.
+  Use Tower’s host APIs for metrics and Git. Changing host backends invalidates
+  cached directories and resume history.
 - A remote Tower row is keyed by a hash of its Tower id with the high bit
   set, clear of any real launcher pid; its `pool_session` is the Tower id,
   which is the binding token and decides the attach argv. Only owned, live

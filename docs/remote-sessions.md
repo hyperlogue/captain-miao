@@ -14,6 +14,15 @@ remain open (end-to-end host verification, and the pool-engine ruling).
 
 ## 0. The shape in one screen
 
+SSH hosts can select Tower in the Hosts panel while `TOWER_INTEGRATION=1` is
+set. For those hosts the dashboard connects directly to the Tower daemon over
+an SSH-forwarded Unix socket. Tower owns session lifecycle, resumable history,
+recent launch directories, host metrics and Git. Miao queries the filesystem
+for Tab completion and directory validation over the same SSH master. An
+unavailable Tower leaves the session backend disconnected. Changing the
+selection preserves existing workers in each pool.
+The diagram below describes hosts served by the built-in backend.
+
 ```
 user's machine (client)                      each session host (server)
 ┌────────────────────────────────┐           ┌───────────────────────────────────────┐
@@ -1265,8 +1274,10 @@ reader retains partially received frames across those completions.
 The Hosts panel always includes **localhost**, even without a local pool. Its
 Codex editor writes this machine's `[codex]` section for direct-local and
 built-in pooled launches. Tower daemon rows show the fixed app-server mode.
-The `tower_codex` field in `ListResumable` and its reply selects and confirms
-inventory from the execution host's Tower endpoint. Remote rows use additive
+SSH Tower hosts query Codex history directly through Tower’s mode-aware
+`conversation.list`. For pooled-localhost, the `tower_codex` field in
+`ListResumable` and its reply selects and confirms inventory from the execution
+host's Tower endpoint. Built-in remote rows use additive
 `GetCodexConfig` / `SetCodexConfig` requests and a `CodexConfig` reply; endpoints
 inside the reply use host-canonical `~` paths. Older servers that ignore these
 requests show settings as unavailable. Mode changes affect new launches and

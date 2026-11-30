@@ -3,7 +3,7 @@ members = ["crates/cm-core", "crates/cm-server", "crates/cm-client", "xtask"]
 exclude = ["vendor/libshpool"]
 
 [workspace.dependencies]
-tower-agents = { git = "https://github.com/hyperlogue/tower", rev = "2b9084703f103d8de14237f424000c3cb4e397c3" }
+tower-agents = { git = "https://github.com/hyperlogue/tower", rev = "6deb81b4cb97d87137f898b1126e214def44b539" }
 tar = { version = "0.4", default-features = false }
 
 [patch.crates-io]
@@ -49,12 +49,14 @@ cc = "1"
 tar.workspace = true
 cm-core = { path = "crates/cm-core" }
 # Tower runs local sessions when `CAPTAIN_MIAO_TOWER` is set (src/tower.rs).
-# One revision for both, so the launcher and its contract cannot drift.
-tower-launcher = { git = "https://github.com/hyperlogue/tower", rev = "2b9084703f103d8de14237f424000c3cb4e397c3" }
+# Pin all Tower crates together with the binaries embedded by xtask.
+tower-launcher = { git = "https://github.com/hyperlogue/tower", rev = "6deb81b4cb97d87137f898b1126e214def44b539" }
+tower-clipboard = { git = "https://github.com/hyperlogue/tower", rev = "6deb81b4cb97d87137f898b1126e214def44b539" }
+tower-terminal = { git = "https://github.com/hyperlogue/tower", rev = "6deb81b4cb97d87137f898b1126e214def44b539" }
 tower-agents.workspace = true
-tower-protocol = { git = "https://github.com/hyperlogue/tower", rev = "2b9084703f103d8de14237f424000c3cb4e397c3", features = ["framing"] }
+tower-protocol = { git = "https://github.com/hyperlogue/tower", rev = "6deb81b4cb97d87137f898b1126e214def44b539", features = ["framing"] }
 # The dashboard speaks to a host's Tower over its (forwarded) socket.
-tower-client = { git = "https://github.com/hyperlogue/tower", rev = "2b9084703f103d8de14237f424000c3cb4e397c3" }
+tower-client = { git = "https://github.com/hyperlogue/tower", rev = "6deb81b4cb97d87137f898b1126e214def44b539" }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "process", "signal"] }

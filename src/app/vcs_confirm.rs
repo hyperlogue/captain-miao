@@ -11,6 +11,7 @@ use super::confirm::{Body, Confirmation, Content};
 use super::format::truncate_str;
 use super::notifications::Level;
 use super::{Action, App, ConfirmAction, InputMode};
+use crate::backend::vcs::Prepared;
 use crate::config;
 use crate::state::HostId;
 
@@ -18,7 +19,7 @@ use crate::state::HostId;
 pub(crate) struct PushConfirmation {
     pub host: HostId,
     pub cwd: String,
-    pub plan: Box<cm_core::vcs::PreparedVcsPush>,
+    pub plan: Prepared<cm_core::vcs::PreparedVcsPush>,
 }
 
 impl App {
@@ -32,17 +33,33 @@ impl App {
         let Some(push) = self.vcs_pushes.pop_front() else {
             return false;
         };
-        let review = PushReview {
-            destination: push.plan.destination(),
-            checkout: format!("{}: {}", push.host.0, push.cwd),
-            commits: push.plan.outgoing_commits().to_vec(),
-        };
-        self.confirmation = Some(Confirmation::question(
-            "Confirm push",
-            review,
-            "push",
-            ConfirmAction::Run(Action::VcsRun(push)),
-        ));
+        self.confirmation = Some(match &push.plan {
+            Prepared::Legacy(p) => {
+                let review = PushReview {
+                    destination: p.destination(),
+                    checkout: format!("{}: {}", push.host.0, push.cwd),
+                    commits: p.outgoing_commits().to_vec(),
+                };
+                Confirmation::question(
+                    "Confirm push",
+                    review,
+                    "push",
+                    ConfirmAction::Run(Action::VcsRun(push)),
+                )
+            }
+            Prepared::Tower(p) => {
+                let review = format!(
+                    "Push {} to {}?\n{}: {}\nCommit {}",
+                    p.branch, p.destination, push.host.0, push.cwd, p.target
+                );
+                Confirmation::question(
+                    "Confirm push",
+                    review,
+                    "push",
+                    ConfirmAction::Run(Action::VcsRun(push)),
+                )
+            }
+        });
         true
     }
 

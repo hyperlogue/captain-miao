@@ -47,6 +47,7 @@ use super::{
     Action, App, InputMode, KillOrigin, KillResult, KillWindow, PickerKind, ReportOrigin,
     RestartSpec, ResumeLoad, SessionSnapshotEntry,
 };
+use crate::backend::vcs::Prepared;
 
 /// Lines of terminal output captured for the preview panel — its vertical
 /// scroll-up depth. The draw side (`draw_preview`) parses/scrolls within this.
@@ -131,12 +132,12 @@ enum VcsMsg {
     PushPrepared {
         host: HostId,
         cwd: String,
-        result: Result<Box<cm_core::vcs::PreparedVcsPush>, String>,
+        result: Result<Prepared<cm_core::vcs::PreparedVcsPush>, String>,
     },
     PullPrepared {
         host: HostId,
         cwd: String,
-        result: Result<Box<cm_core::vcs::PreparedVcsPull>, String>,
+        result: Result<Prepared<cm_core::vcs::PreparedVcsPull>, String>,
     },
     Status {
         host: HostId,
@@ -261,7 +262,7 @@ fn prepare_vcs_command(
                     })
                     .await
                     .unwrap_or_else(|_| Err("git failed".into()))
-                    .map(Box::new)
+                    .map(|p| Prepared::Legacy(Box::new(p)))
                 }
                 RemoteReach::Up(remote) => {
                     remote
@@ -280,7 +281,7 @@ fn prepare_vcs_command(
                     })
                     .await
                     .unwrap_or_else(|_| Err("git failed".into()))
-                    .map(Box::new)
+                    .map(|p| Prepared::Legacy(Box::new(p)))
                 }
                 RemoteReach::Up(remote) => {
                     remote
@@ -380,7 +381,8 @@ fn apply_vcs(app: &mut App, tx: &tokio::sync::mpsc::UnboundedSender<VcsMsg>, msg
                 return;
             };
             match result {
-                Ok(plan) if !plan.outgoing_commits().is_empty() => {
+                Ok(plan) if !matches!(&plan, Prepared::Legacy(p) if p.outgoing_commits().is_empty()) =>
+                {
                     app.update_notification(
                         id,
                         Level::Info,
@@ -431,9 +433,12 @@ fn start_vcs_push(
     tx: &tokio::sync::mpsc::UnboundedSender<VcsMsg>,
     host: HostId,
     cwd: String,
-    plan: Box<cm_core::vcs::PreparedVcsPush>,
+    plan: Prepared<cm_core::vcs::PreparedVcsPush>,
 ) {
-    let summary = format!("Pushing {} ↔ {}…", plan.branch(), plan.destination());
+    let summary = match &plan {
+        Prepared::Legacy(p) => format!("Pushing {} ↔ {}…", p.branch(), p.destination()),
+        Prepared::Tower(p) => format!("Pushing {} ↔ {}…", p.branch, p.destination),
+    };
     start_vcs_command(
         app,
         tx,
@@ -442,17 +447,21 @@ fn start_vcs_push(
         "pushing",
         summary,
         |remote, cwd, deadline| async move {
-            match remote {
-                Some(remote) => {
+            match (remote, plan) {
+                (Some(remote), Prepared::Tower(p)) => {
+                    remote.execute_tower_vcs(VCS_COMMAND_TIMEOUT, p).await
+                }
+                (Some(remote), Prepared::Legacy(p)) if remote.ssh_tower().is_none() => {
                     remote
-                        .execute_push_within(VCS_COMMAND_TIMEOUT, cwd, plan)
+                        .execute_push_within(VCS_COMMAND_TIMEOUT, cwd, p)
                         .await
                 }
-                None => tokio::task::spawn_blocking(move || {
-                    cm_core::vcs::execute_push(&cwd, &plan, deadline)
+                (None, Prepared::Legacy(p)) => tokio::task::spawn_blocking(move || {
+                    cm_core::vcs::execute_push(&cwd, &p, deadline)
                 })
                 .await
                 .unwrap_or_else(|_| Err("git failed".into())),
+                _ => Err("Host backend changed; prepare the operation again".into()),
             }
         },
     );
@@ -463,9 +472,12 @@ fn start_vcs_pull(
     tx: &tokio::sync::mpsc::UnboundedSender<VcsMsg>,
     host: HostId,
     cwd: String,
-    plan: Box<cm_core::vcs::PreparedVcsPull>,
+    plan: Prepared<cm_core::vcs::PreparedVcsPull>,
 ) {
-    let summary = format!("Pulling {} ↔ {}…", plan.branch(), plan.destination());
+    let summary = match &plan {
+        Prepared::Legacy(p) => format!("Pulling {} ↔ {}…", p.branch(), p.destination()),
+        Prepared::Tower(p) => format!("Pulling {} ↔ {}…", p.branch, p.destination),
+    };
     start_vcs_command(
         app,
         tx,
@@ -474,17 +486,21 @@ fn start_vcs_pull(
         "pulling",
         summary,
         |remote, cwd, deadline| async move {
-            match remote {
-                Some(remote) => {
+            match (remote, plan) {
+                (Some(remote), Prepared::Tower(p)) => {
+                    remote.execute_tower_vcs(VCS_COMMAND_TIMEOUT, p).await
+                }
+                (Some(remote), Prepared::Legacy(p)) if remote.ssh_tower().is_none() => {
                     remote
-                        .execute_pull_within(VCS_COMMAND_TIMEOUT, cwd, plan)
+                        .execute_pull_within(VCS_COMMAND_TIMEOUT, cwd, p)
                         .await
                 }
-                None => tokio::task::spawn_blocking(move || {
-                    cm_core::vcs::execute_pull(&cwd, &plan, deadline)
+                (None, Prepared::Legacy(p)) => tokio::task::spawn_blocking(move || {
+                    cm_core::vcs::execute_pull(&cwd, &p, deadline)
                 })
                 .await
                 .unwrap_or_else(|_| Err("git failed".into())),
+                _ => Err("Host backend changed; prepare the operation again".into()),
             }
         },
     );
@@ -659,6 +675,13 @@ fn start_resume_load(app: &mut App, inboxes: &mut LoopInboxes, host: HostId, res
                 &remote,
             )));
             let tx = inboxes.resume_tx.clone();
+            if let Some(tower) = remote.ssh_tower().cloned() {
+                tokio::spawn(async move {
+                    let rows = tower.resume_candidates(limit).await;
+                    let _ = tx.send(load(host, rows, false, source));
+                });
+                return;
+            }
             tokio::task::spawn_blocking(move || {
                 let (candidates, errors, cached) =
                     remote.list_resumable_snapshot(limit, true, true);
@@ -1483,6 +1506,11 @@ fn record_launch_window(
     let Some(window) = result.window else {
         return false;
     };
+    // The host has now recorded the open. A picker opened while the launch
+    // was pending may have cached the previous list.
+    if !app.is_direct_local(&host) {
+        app.invalidate_recent_dirs(&host);
+    }
     if app.record_window_binding(host.clone(), token.clone(), window.clone(), attach_id) {
         // Background spawning can receive FailedToStart before Kitty returns
         // the window id. The reload already saw the status transition but had
@@ -1632,7 +1660,10 @@ fn poll_launches(app: &mut App, fs_dirty: &mut bool) -> bool {
         |request| {
             backends.iter().any(|backend| {
                 backend.host_id() == request.window.host
-                    && backend.conn_state().is_connected()
+                    // An acknowledged Tower reservation can precede its first
+                    // subscription snapshot on a cold connection.
+                    && (backend.conn_state().is_connected()
+                        || (backend.is_ssh_tower() && matches!(backend.conn_state(), crate::backend::ConnState::Connecting)))
                     && match (backend, &request.owner) {
                         (Backend::Local(_), None) => true,
                         (Backend::Remote(current), Some(owner)) => Arc::ptr_eq(current, owner),
@@ -3219,11 +3250,7 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
                             format!("Checking directory…\n{}: {cwd}", host.0), None,
                             async move {
                                 if let Some(remote) = remote {
-                                    match remote.request_within(Duration::from_secs(30), |req_id|
-                                        crate::protocol::ClientFrame::CheckDir { req_id, path }).await {
-                                        Some(crate::protocol::ServerFrame::DirChecked { exists, .. }) => Ok(exists),
-                                        _ => anyhow::bail!("Could not check directory: host did not respond"),
-                                    }
+                                    remote.check_workdir(path).await
                                 } else {
                                     tokio::task::spawn_blocking(move || dir_exists(&cm_core::paths::expand_home(&path, &home)))
                                         .await.map_err(anyhow::Error::from)

@@ -5969,6 +5969,87 @@ fn reap_never_touches_a_hand_launched_rows_own_pane() {
 }
 
 #[test]
+fn switching_ssh_to_tower_preserves_the_legacy_window_and_its_binding() {
+    use crate::backend::{Backend, ConnState, RemoteBackend, Transport};
+    use crate::state::{HostId, WindowBinding};
+
+    const CHILD: &str = "CM_TEST_TOWER_LEGACY_WINDOW";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tests::switching_ssh_to_tower_preserves_the_legacy_window_and_its_binding",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(crate::tower::FLAG, "1")
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("XDG_RUNTIME_DIR", dir.path().join("run"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    // Only the UI is under test; entering without polling prevents any SSH dial.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut d = TestDashboard::new(120, 10);
+    d.app.capabilities.floating_sessions = true;
+    let host = HostId("fixture".into());
+    let remote = RemoteBackend::connect(
+        Transport::Ssh {
+            target: "fixture.invalid".into(),
+            local_sock: Default::default(),
+            options: vec![],
+            forwards: vec![],
+            clipboard: false,
+            tower: true,
+        },
+        host.clone(),
+    );
+    remote.simulate_link_for_tests(ConnState::Connected, false);
+    d.app.backends.push(Backend::Remote(remote));
+
+    let binding = WindowBinding {
+        window_id: WindowId::from(777u64),
+        host: host.0.clone(),
+        launcher_pid: 7,
+        token: "legacy".into(),
+        attach_id: Some("attempt".into()),
+        terminal: d.app.terminal_identity.clone(),
+    };
+    d.app.seed_window_bindings(vec![binding.clone()]);
+    let old = LauncherState {
+        host,
+        pool_session: Some("legacy".into()),
+        window_id: None,
+        ..session(7, "/fixture", SessionStatus::Idle)
+    };
+    assert!(
+        d.app
+            .reap_departed_windows(std::slice::from_ref(&old))
+            .is_empty()
+    );
+    d.app.write_window_bindings_file();
+    assert_eq!(
+        d.app.last_bindings.borrow().as_deref(),
+        Some(std::slice::from_ref(&binding))
+    );
+    assert_eq!(d.app.window_id_for_session(&old), Some(binding.window_id));
+}
+
+#[test]
 fn reap_departed_windows_covers_remote_attach_pane() {
     use crate::state::HostId;
     // A remote row whose pool session died (the mirror dropped it) leaves the
@@ -10768,7 +10849,7 @@ fn queue_test_push_commits(app: &mut App, cwd: &str, commits: Vec<cm_core::vcs::
         .push_back(super::vcs_confirm::PushConfirmation {
             host,
             cwd: cwd.into(),
-            plan,
+            plan: crate::backend::vcs::Prepared::Legacy(plan),
         });
 }
 

@@ -13,14 +13,14 @@ struct Channels {
     streams: Vec<StdStream>,
 }
 
-struct Relay {
+pub(super) struct Relay {
     directory: tempfile::TempDir,
     channels: Arc<Mutex<Channels>>,
     task: tokio::task::AbortHandle,
 }
 
 impl Relay {
-    fn start(parent: &Path, service: PathBuf) -> std::io::Result<Self> {
+    pub(super) fn start(parent: &Path, service: PathBuf) -> std::io::Result<Self> {
         ssh::prepare_socket_dir(parent)?;
         // A new random directory for every grant, including after a dashboard
         // restart. A surviving old SSH forward must never regain access.
@@ -53,7 +53,7 @@ impl Relay {
         })
     }
 
-    fn path(&self) -> PathBuf {
+    pub(super) fn path(&self) -> PathBuf {
         self.directory.path().join("s")
     }
 }

@@ -339,11 +339,9 @@ impl WindowBindings {
             .collect()
     }
 
-    /// Forget every expectation for sessions no longer present on their host, so
-    /// a killed session isn't reattached forever. `live` is the set of
-    /// `(host, token)` pairs the current rows carry.
-    pub(crate) fn retain_expected(&mut self, live: &HashSet<BindingKey>) {
-        self.expected.retain(|k| live.contains(k));
+    /// Forget expectations once the hosting subscription confirms their absence.
+    pub(crate) fn retain_expected(&mut self, keep: impl FnMut(&BindingKey) -> bool) {
+        self.expected.retain(keep);
     }
 
     pub(crate) fn attach_id_for(&self, host: &HostId, token: &str) -> Option<&str> {
@@ -546,7 +544,7 @@ mod tests {
         );
 
         // A session that's gone from the host stops being expected at all.
-        b.retain_expected(&HashSet::new());
+        b.retain_expected(|_| false);
         assert!(b.expected_without_window(&host("h1")).is_empty());
     }
 
