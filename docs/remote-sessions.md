@@ -491,7 +491,7 @@ GetVitals{req_id}                      Vitals{req_id, vitals}
   stop stranding deployed daemons. The sharper half of the problem is
   mechanically unchanged: the daemon hosts the pool and pool children die with
   it (session leaders on its pty masters), so restarting it to upgrade still
-  ends every pooled session on the host.
+  ends the sessions in `miao-server`'s pool. Tower workers have their own pool.
 
   What changed is that this is no longer the *user's* problem — `u` in the
   hosts panel (§9) upgrades a host and resumes what the restart ended, so the
@@ -1365,8 +1365,8 @@ decides what they mean**.
     shortcut. Without an upgrade offer, details explain that the server is
     older than the dashboard instead of advertising an unavailable action.
   - **Two refusals, and they are one rule seen twice.** The upgrade ends every
-    session on the host and brings each one back as a window *here*, so it
-    declines a host with any **non-idle** session and any session **another
+    session in `miao-server`'s pool and brings each one back as a window *here*, so it
+    declines an upgrade if that pool has any **non-idle** session or any session **another
     client is attached to** — the first would lose work, the second would take
     a session from whoever is using it rather than hand it back. "Idle" is the
     restart-all whitelist (`Idle | Compacted`), deliberately not

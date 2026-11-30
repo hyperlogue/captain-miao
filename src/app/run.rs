@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 use super::notifications::Level;
 use super::render_backend::DashboardTerminal;
 use crate::agent::AgentKind;
-use crate::backend::{Backend, CleanupPolicy, KillOutcome, OpenSpec, ShellPlan};
+use crate::backend::{
+    AttachPlan, Backend, CleanupPolicy, KillOutcome, OpenSpec, ResumePlan, ShellPlan,
+};
 use crate::config;
 use crate::state::{self, HostId, SessionKey};
 use crate::terminal::{
@@ -1563,6 +1565,10 @@ fn start_resume_session(
     fork: bool,
     host: HostId,
 ) {
+    enum Resumed {
+        Running(String, AttachPlan),
+        Opened(String, terminal::SpawnResult, Arc<str>),
+    }
     let spec = OpenSpec {
         agent,
         cwd: cwd.clone(),
@@ -1572,27 +1578,49 @@ fn start_resume_session(
     let Some(backend) = app.backend_for(&host) else {
         return;
     };
-    let open = backend.open_session_task(spec);
+    let owner = match backend {
+        Backend::Remote(remote) => Some(Arc::clone(remote)),
+        Backend::Local(_) => None,
+    };
+    let open = backend.resume_session_task(spec);
     let launch = launch_window(app, agent, &cwd, &host, &LAUNCH_COPY_RESUME);
     app.start_operation(
         format!("resume:{}:{session_id}:{fork}", host.0),
         format!("Resuming session…\n{}: {cwd}", host.0),
         None,
         async move {
-            let plan = open.await?;
+            let plan = match open.await? {
+                ResumePlan::Running {
+                    session_name,
+                    attach,
+                } => {
+                    return Ok(Resumed::Running(session_name, attach));
+                }
+                ResumePlan::Open(plan) => plan,
+            };
             let (token, spec) = launch.prepare(plan);
             let result = super::operations::within(terminal::spawn(spec)).await?;
             anyhow::ensure!(
                 result.window.is_some(),
                 "Resume failed: terminal returned no window id"
             );
-            Ok((token, result, launch.local_token))
+            Ok(Resumed::Opened(token, result, launch.local_token))
         },
-        move |app, (token, result, attach_id)| {
-            let id = result.window.clone().unwrap();
-            if record_launch_window(app, host, token, result, &attach_id) {
-                app.pending_focus_window = Some((id.clone(), Instant::now()));
-                start_focus(app, id);
+        move |app, resumed| match resumed {
+            Resumed::Running(token, attach) => {
+                if let (Some(Backend::Remote(current)), Some(owner)) =
+                    (app.backend_for(&host), owner)
+                    && Arc::ptr_eq(current, &owner)
+                {
+                    attach_pool_session(app, host, token, AttachSource::Verified(attach), true);
+                }
+            }
+            Resumed::Opened(token, result, attach_id) => {
+                let id = result.window.clone().unwrap();
+                if record_launch_window(app, host, token, result, &attach_id) {
+                    app.pending_focus_window = Some((id.clone(), Instant::now()));
+                    start_focus(app, id);
+                }
             }
         },
     );
@@ -1648,25 +1676,6 @@ fn poll_launches(app: &mut App, fs_dirty: &mut bool) -> bool {
     changed
 }
 
-/// Spawn a local window attached to a running pool session and bind it, so the
-/// dashboard tracks (and later prunes) it. The one place an attach window is
-/// created: `Enter` on a detached row, and the reconnect sweep's auto-reattach
-/// (§7) both come through here, so they can't drift on placement or binding.
-///
-/// `force` steals the session from whichever client currently holds it — only
-/// ever set behind a confirmation, since the pool is one client at a time and
-/// attaching otherwise declines rather than kicking someone (§10.2).
-///
-/// `focus` raises the new window when the attach was the user's own `Enter`, and
-/// is false for the reconnect sweep — a host coming back can restore five
-/// windows at once, which must not fight the user for the cursor. An attach
-/// spawn is `take_focus: false` on both backends (the spawn itself must not yank
-/// the client mid-creation), so the raise is an explicit `focus_window` after the
-/// binding is recorded — the same call `Enter` on an already-attached row makes.
-///
-/// Returns whether a window was actually attached and bound, so a caller
-/// attaching a whole batch (`Space A`) can report how much of it landed. The
-/// single-attach callers ignore it: the status line already said what happened.
 fn start_close(app: &mut App, wid: WindowId) {
     app.start_background(
         format!("close:{wid}"),
@@ -1695,6 +1704,10 @@ fn start_terminal_snapshot(app: &mut App) {
 
 fn start_focus(app: &mut App, id: WindowId) {
     let key = app.selected_key();
+    start_focus_for(app, id, key);
+}
+
+fn start_focus_for(app: &mut App, id: WindowId, key: Option<super::FlagKey>) {
     app.start_operation(
         format!("focus:{id}"),
         "Focusing session window…".into(),
@@ -1721,11 +1734,20 @@ fn start_focus(app: &mut App, id: WindowId) {
     );
 }
 
-async fn attach_pool_session(
+enum AttachSource {
+    Pool { force: bool },
+    // The conflicting owner can arrive before the first Tower snapshot.
+    Verified(AttachPlan),
+}
+
+/// Focus the bound window or schedule one attach per host and pool token.
+/// Only an interactive attach raises the window. The reconnect sweep and
+/// batch attach use the same binding path without moving focus.
+fn attach_pool_session(
     app: &mut App,
     host: HostId,
     pool_session: String,
-    force: bool,
+    source: AttachSource,
     focus: bool,
 ) -> bool {
     if !app.operations.has_capacity() {
@@ -1735,24 +1757,30 @@ async fn attach_pool_session(
         );
         return false;
     }
+    let row_key = app
+        .sessions
+        .iter()
+        .find(|row| row.host == host && row.binding_token() == Some(pool_session.as_str()))
+        .map(super::flag_key);
     if let Some(window) = app
         .window_bindings
         .window_for(&host, &pool_session)
         .cloned()
     {
         if focus {
-            start_focus(app, window);
+            start_focus_for(app, window, row_key);
         }
         return false;
     }
-    // Resolve the plan before the match so the backend borrow ends before `app`
-    // is touched again.
-    let plan = app
-        .backend_for(&host)
-        .ok_or_else(|| anyhow::anyhow!("unknown host {}", host.0))
-        .and_then(|b| b.attach_plan(&pool_session, force));
+    let plan = match source {
+        AttachSource::Verified(plan) => Ok(plan),
+        AttachSource::Pool { force } => app
+            .backend_for(&host)
+            .ok_or_else(|| anyhow::anyhow!("unknown host {}", host.0))
+            .and_then(|b| b.attach_plan(&pool_session, force)),
+    };
     let argv = match plan {
-        Ok(crate::backend::AttachPlan { argv }) => argv,
+        Ok(AttachPlan { argv }) => argv,
         Err(e) => {
             app.set_status(format!("Cannot attach: {e}"), true);
             return false;
@@ -1817,7 +1845,7 @@ async fn attach_pool_session(
                 app.window_tab_cache.insert(id.clone(), tab);
             }
             if focus && app.selected_key() == selected {
-                start_focus(app, id.clone());
+                start_focus_for(app, id.clone(), row_key);
                 app.pending_focus_window = Some((id, Instant::now()));
             }
         },
@@ -1874,9 +1902,15 @@ fn close_reported_sessions(app: &mut App, inboxes: &LoopInboxes) -> bool {
     true
 }
 
-async fn reattach_session(app: &mut App, host: HostId, pool_session: String) {
+fn reattach_session(app: &mut App, host: HostId, pool_session: String) {
     let previously_focused = app.pending_focus_window.clone();
-    attach_pool_session(app, host, pool_session, false, false).await;
+    attach_pool_session(
+        app,
+        host,
+        pool_session,
+        AttachSource::Pool { force: false },
+        false,
+    );
     app.pending_focus_window = previously_focused;
 }
 
@@ -1889,7 +1923,7 @@ async fn reattach_session(app: &mut App, host: HostId, pool_session: String) {
 /// keypress left it (each attach would otherwise queue its own
 /// `pending_focus_window` and the last window to come up would win the cursor).
 /// Returns `(attached, total)`.
-async fn attach_all(
+fn attach_all(
     app: &mut App,
     targets: Vec<(HostId, String)>,
     terminal: &mut DashboardTerminal,
@@ -1902,7 +1936,13 @@ async fn attach_all(
         // progress rather than one frozen frame for the whole run.
         app.attaching = Some(pool_session.clone());
         terminal.draw(|frame| app.draw(frame))?;
-        if attach_pool_session(app, host, pool_session, false, false).await {
+        if attach_pool_session(
+            app,
+            host,
+            pool_session,
+            AttachSource::Pool { force: false },
+            false,
+        ) {
             ok += 1;
         }
     }
@@ -2351,7 +2391,7 @@ async fn reload_pass(
     // the expected-attached flag exists to draw. Done here rather than
     // in `reload_sessions` because it spawns windows.
     for (host, pool_session) in std::mem::take(&mut app.pending_reattach) {
-        reattach_session(app, host, pool_session).await;
+        reattach_session(app, host, pool_session);
     }
     // A host back from an upgrade owes its user everything the restart
     // ended. Resumed, not reattached: the pool session died with the
@@ -3475,11 +3515,17 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
                         pool_session,
                         force,
                     } => {
-                        attach_pool_session(&mut app, host, pool_session, force, true).await;
+                        attach_pool_session(
+                            &mut app,
+                            host,
+                            pool_session,
+                            AttachSource::Pool { force },
+                            true,
+                        );
                         app.attaching = None;
                     }
                     Action::AttachAll { targets } => {
-                        let (ok, total) = attach_all(&mut app, targets, terminal).await?;
+                        let (ok, total) = attach_all(&mut app, targets, terminal)?;
                         let msg = if ok == total {
                             format!("Opening {ok} attach {}", super::plural_sessions(ok))
                         } else {

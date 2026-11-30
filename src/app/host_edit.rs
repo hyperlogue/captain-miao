@@ -1819,7 +1819,7 @@ impl App {
                             format!("Cannot upgrade \"{}\": {why}", host.0),
                         ),
                         None => {
-                            let n = self.host_session_counts(&host).0;
+                            let n = self.upgrade_restore_list(&host).len();
                             super::confirm::Confirmation::question(
                                 "Upgrade server",
                                 format!(
@@ -1828,10 +1828,8 @@ impl App {
                                     offer.version,
                                     match n {
                                         0 => "The daemon restarts.".to_string(),
-                                        n => format!(
-                                            "{n} idle {} restart with it.",
-                                            super::plural_sessions(n)
-                                        ),
+                                        1 => "1 idle session restarts with it.".to_string(),
+                                        n => format!("{n} idle sessions restart with it."),
                                     }
                                 ),
                                 "upgrade",

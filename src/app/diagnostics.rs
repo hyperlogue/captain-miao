@@ -38,13 +38,16 @@ pub(super) fn session_diagnostics(
         return lines;
     }
     if !state.codex_mode.is_native() {
-        let message = match state.codex_connected {
-            Some(true) => "Codex app-server connected",
-            Some(false) => "Codex app-server disconnected",
-            None if state.session_id.is_none() => "Waiting for Codex to connect",
-            None => "Codex connection not reported by launcher",
+        let (message, attention) = match state.codex_connected {
+            Some(true) => ("Codex app-server connected", false),
+            Some(false) => ("Codex app-server disconnected", true),
+            None if state.codex_control && state.session_id.is_none() => {
+                ("Waiting for Codex to connect", true)
+            }
+            // Tower reports the mode without exposing the TUI's connection state.
+            None => ("Codex app-server connection status unavailable", false),
         };
-        add("Link", message.into(), state.codex_connected != Some(true));
+        add("Link", message.into(), attention);
     }
     match &state.cleanup {
         Some(CleanupStatus::InProgress) => {
@@ -158,5 +161,21 @@ mod tests {
         let mut row = LauncherState::for_test(AgentKind::Codex, SessionStatus::Idle);
         row.updated_at = 0;
         assert!(session_diagnostics(&row, ConnState::Connected, &Keymap::defaults()).is_empty());
+    }
+
+    #[test]
+    fn unreported_codex_link_is_informational_with_or_without_a_thread_id() {
+        let mut row = LauncherState::for_test(AgentKind::Codex, SessionStatus::Idle);
+        row.codex_mode = cm_core::agents::codex::CodexMode::AppServer;
+        for id in [Some("thread".to_owned()), None] {
+            row.session_id = id;
+            let lines = session_diagnostics(&row, ConnState::Connected, &Keymap::defaults());
+            let link = lines.iter().find(|line| line.label == "Link").unwrap();
+            assert!(!link.attention, "{}", link.message);
+            assert_eq!(
+                link.message,
+                "Codex app-server connection status unavailable"
+            );
+        }
     }
 }

@@ -66,6 +66,7 @@ mod tower_remote;
 mod vcs;
 pub(crate) use provision::{ConsentPrompt, UpgradeOffer, set_consent_channel, upgrade_host_server};
 use provision::{Provisioning, UploadGate, incompatible_daemon_reason, resolve_remote_exe};
+pub(crate) use tower_remote::is_tower_key;
 
 // =============================================================================
 // ssh plumbing, shared with `provision`
@@ -926,6 +927,16 @@ pub(crate) struct AttachPlan {
     pub argv: Vec<String>,
 }
 
+/// A plain resume can find a running Tower worker with a window already bound
+/// to it. Let the dashboard reuse that binding before spawning a terminal.
+pub(crate) enum ResumePlan {
+    Open(LaunchPlan),
+    Running {
+        session_name: String,
+        attach: AttachPlan,
+    },
+}
+
 /// What came of asking a host to end a session.
 ///
 /// A missing session is success for an optimistic hide. A transport failure or
@@ -970,14 +981,26 @@ pub(crate) enum BindingPresence {
 }
 
 impl Backend {
-    /// Ownership includes rows hidden by an optimistic Kill. Only the host's
-    /// removal releases a conversation for Resume, not presentation filtering.
-    pub(crate) fn manages_conversation(&self, agent: crate::agent::AgentKind, id: &str) -> bool {
-        let matches = |s: &LauncherState| s.agent == agent && s.session_id.as_deref() == Some(id);
+    /// Check the unfiltered host mirror too: a row hidden during Kill still
+    /// owns its conversation. Only a Tower resume can reuse a running owner.
+    pub(crate) fn blocks_resume(&self, agent: crate::agent::AgentKind, id: &str) -> bool {
+        let blocks = |s: &LauncherState| {
+            s.agent == agent && s.session_id.as_deref() == Some(id) && !self.can_reuse_owner(s)
+        };
         match self {
-            Self::Local(host) => host.list_sessions().iter().any(matches),
-            Self::Remote(remote) => remote.all_rows().iter().any(matches),
+            Self::Local(host) => host.list_sessions().iter().any(blocks),
+            Self::Remote(remote) => remote.all_rows().iter().any(blocks),
         }
+    }
+
+    pub(crate) fn can_reuse_owner(&self, row: &LauncherState) -> bool {
+        let Self::Remote(remote) = self else {
+            return false;
+        };
+        let key = row.key();
+        remote.tower_enabled()
+            && is_tower_key(&key)
+            && !remote.presumed_dead.lock().unwrap().contains_key(&key)
     }
 
     pub(crate) fn binding_presence(&self, token: &str) -> BindingPresence {
@@ -1430,6 +1453,22 @@ impl Backend {
                 })
             }
         }
+    }
+
+    pub(crate) fn resume_session_task(
+        &self,
+        spec: OpenSpec,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<ResumePlan>> + Send>>
+    {
+        if matches!(spec.resume, Some((_, false)))
+            && let Self::Remote(remote) = self
+            && let Some(tower) = remote.tower.as_ref().filter(|tower| tower.enabled)
+        {
+            let tower = Arc::clone(tower);
+            return Box::pin(async move { tower.resume(spec).await });
+        }
+        let open = self.open_session_task(spec);
+        Box::pin(async move { open.await.map(ResumePlan::Open) })
     }
 
     /// How to open a window onto an *already-running* pooled session on this
@@ -2322,6 +2361,10 @@ impl RemoteBackend {
 
     pub(crate) fn tower_enabled(&self) -> bool {
         self.tower.as_ref().is_some_and(|link| link.enabled)
+    }
+
+    pub(crate) fn tower_reported(&self) -> bool {
+        self.tower.as_ref().is_some_and(|link| link.reported())
     }
 
     pub(crate) fn list_resumable_snapshot(

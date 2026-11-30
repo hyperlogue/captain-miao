@@ -107,8 +107,11 @@ owns the local side and the record-to-row mapping both sides use;
   `tower-client`. One connection carries the `agents` subscription and session
   calls. A daemon predating `requests.concurrent.v1` pauses events during a call.
   Miao retries an unsent request once. If a sent request loses its reply,
-  only kill, tag patch and attention clear can repeat. Opening a session
-  reserves it. A call timeout leaves the connection usable. Connection loss
+  Miao can repeat an agent lookup, kill, tag patch or attention clear.
+  It sends a session reservation only once because the first call may have succeeded.
+  A plain resume that receives `already_managed` looks up the returned Tower ID
+  with `agent.get`. A matching, attachable Tower terminal can reuse its window.
+  A call timeout leaves the connection usable. Connection loss
   releases that generation's forward and socket path. The window runs `tower-cli attach`.
 - The socket path comes from the daemon's `daemon status` report (`socket`),
   or, for a daemon that predates it and for hosts where Tower is disabled,

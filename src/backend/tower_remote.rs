@@ -33,8 +33,8 @@ use tower_client::{Connection, Error};
 use tower_protocol::AgentRecord;
 
 use super::{
-    ConnLog, KillOutcome, LaunchPlan, OpenSpec, REMOTE_OUTPUT_CAP, capped_output, host_text_safe,
-    login_shell_quote_arg, login_shell_safe, ssh_common_opts,
+    AttachPlan, ConnLog, KillOutcome, LaunchPlan, OpenSpec, REMOTE_OUTPUT_CAP, ResumePlan,
+    capped_output, host_text_safe, login_shell_quote_arg, login_shell_safe, ssh_common_opts,
 };
 use crate::state::{self, HostId, LauncherState, SessionFlags, SessionKey};
 
@@ -121,8 +121,8 @@ struct Endpoint {
 #[derive(Debug)]
 struct Failure {
     unreachable: bool,
-    /// Tower's error code, for a call the daemon refused.
-    code: Option<String>,
+    /// Structured details for a call the daemon refused.
+    data: Option<tower_protocol::ErrorData>,
     message: String,
 }
 
@@ -132,21 +132,34 @@ impl Failure {
             return Self {
                 unreachable: false,
                 message: format!("{}: {}", rpc.data.code, rpc.message),
-                code: Some(rpc.data.code),
+                data: Some(rpc.data),
             };
         }
+        Self::other(format!("`{method}` failed: {error}"))
+    }
+
+    fn other(message: impl Into<String>) -> Self {
         Self {
             unreachable: false,
-            code: None,
-            message: format!("`{method}` failed: {error}"),
+            data: None,
+            message: message.into(),
         }
     }
 
     fn unreachable(message: impl Into<String>) -> Self {
         Self {
             unreachable: true,
-            code: None,
-            message: message.into(),
+            ..Self::other(message)
+        }
+    }
+
+    fn existing_id(&self) -> Option<&str> {
+        let data = self.data.as_ref()?;
+        match (data.code.as_str(), data.details.get("id")) {
+            ("already_managed", Some(tower_protocol::Value::String(id))) if !id.is_empty() => {
+                Some(id)
+            }
+            _ => None,
         }
     }
 }
@@ -308,11 +321,15 @@ impl TowerLink {
     /// Reserve a session for `spec`; it starts when its window attaches, so
     /// the agent meets the real terminal.
     pub(crate) async fn open(&self, spec: OpenSpec) -> anyhow::Result<LaunchPlan> {
-        self.ready()
+        self.reserve(&spec)
             .await
-            .map_err(|reason| anyhow::anyhow!("Tower on {}: {reason}", self.host))?;
+            .map_err(|e| anyhow::anyhow!("Tower on {}: {e}", self.host))
+    }
+
+    async fn reserve(&self, spec: &OpenSpec) -> Result<LaunchPlan, Failure> {
+        self.ready().await.map_err(Failure::unreachable)?;
         let harness = crate::tower::harness(spec.agent)
-            .ok_or_else(|| anyhow::anyhow!(crate::agent::UNKNOWN_AGENT_REFUSAL))?;
+            .ok_or_else(|| Failure::other(crate::agent::UNKNOWN_AGENT_REFUSAL))?;
         let args = spec
             .worktree
             .as_deref()
@@ -322,7 +339,7 @@ impl TowerLink {
             "harness": harness.id(),
             "cwd": spec.cwd,
             "args": args,
-            "resume": spec.resume.map(|(id, fork)| serde_json::json!({
+            "resume": spec.resume.as_ref().map(|(id, fork)| serde_json::json!({
                 "native_session_id": id,
                 "fork": fork,
             })),
@@ -332,10 +349,7 @@ impl TowerLink {
         if harness == tower_agents::Harness::Codex {
             params["mode"] = "app-server".into();
         }
-        let opened = self
-            .rpc("session.open", params)
-            .await
-            .map_err(|failure| anyhow::anyhow!("Tower on {}: {failure}", self.host))?;
+        let opened = self.rpc("session.open", params).await?;
         tracing::debug!(
             elapsed_us = start.elapsed().as_micros() as u64,
             "Tower session.open confirmed"
@@ -343,7 +357,7 @@ impl TowerLink {
         let id = opened
             .get("id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("Tower on {} returned no session id", self.host))?
+            .ok_or_else(|| Failure::other("session.open returned no session id"))?
             .to_string();
         self.log.info(format!("Tower reserved session {id}"));
         if self.forget_kill(&id) {
@@ -355,6 +369,88 @@ impl TowerLink {
         })
     }
 
+    pub(super) async fn resume(&self, spec: OpenSpec) -> anyhow::Result<ResumePlan> {
+        let failure = match self.reserve(&spec).await {
+            Ok(plan) => return Ok(ResumePlan::Open(plan)),
+            Err(failure) => failure,
+        };
+        let (Some(id), Some((native, false))) = (failure.existing_id(), &spec.resume) else {
+            anyhow::bail!("Tower on {}: {failure}", self.host);
+        };
+        // The subscription can lag a reservation or a daemon restart. Verify
+        // the ID from the refusal on the same host before opening a window.
+        let session = format!("Tower on {}: session {id}", self.host);
+        let value = self
+            .rpc("agent.get", serde_json::json!({"id":id}))
+            .await
+            .map_err(|error| anyhow::anyhow!("{session} could not be verified: {error}"))?;
+        let record: AgentRecord = serde_json::from_value(value)
+            .map_err(|error| anyhow::anyhow!("{session} has an unreadable record: {error}"))?;
+        anyhow::ensure!(
+            record.id == id
+                && record.native_session_id.as_ref() == Some(native)
+                && crate::tower::harness(spec.agent)
+                    .is_some_and(|harness| record.harness == harness.id()),
+            "{session} has a different conversation identity"
+        );
+        let ended = matches!(record.status.as_str(), "exited" | "lost");
+        if record.ownership == "registered" {
+            if ended {
+                anyhow::bail!(
+                    "{session} has an ended external registration ({}). Retry after Tower expires it.",
+                    record.status
+                );
+            }
+            anyhow::bail!(
+                "{session} is registered externally ({}). Continue in its original terminal or close that session before retrying.",
+                record.status
+            );
+        }
+        anyhow::ensure!(
+            record.ownership == "owned",
+            "{session} is not owned by Tower"
+        );
+        if ended {
+            anyhow::ensure!(
+                record.caps.resume,
+                "{session} is {} and its backend cannot resume it. Inspect it with tower-cli get {id}.",
+                record.status
+            );
+            anyhow::bail!(
+                "{session} is now {}. Retry resuming the conversation.",
+                record.status
+            );
+        }
+        anyhow::ensure!(
+            record.protocol.as_deref() == Some("terminal")
+                && record
+                    .pool_session
+                    .as_deref()
+                    .is_some_and(|pool| !pool.is_empty())
+                && record.caps.attach,
+            "{session} has no attachable Tower terminal"
+        );
+        anyhow::ensure!(
+            spec.agent != crate::agent::AgentKind::Codex
+                || record.mode.as_deref() == Some("app-server"),
+            "{session} has a different Codex mode. Open its existing terminal to continue."
+        );
+        anyhow::ensure!(
+            !self
+                .presumed_dead
+                .lock()
+                .unwrap()
+                .contains_key(&SessionKey::from_launcher_pid(launcher_key(id))),
+            "{session} is closing"
+        );
+        Ok(ResumePlan::Running {
+            session_name: id.to_owned(),
+            attach: AttachPlan {
+                argv: self.attach_argv(id),
+            },
+        })
+    }
+
     pub(crate) async fn kill(&self, id: &str) -> KillOutcome {
         match self
             .rpc("session.kill", serde_json::json!({"id": id}))
@@ -362,7 +458,12 @@ impl TowerLink {
         {
             Ok(_) => KillOutcome::Signalled,
             Err(failure) if failure.unreachable => KillOutcome::Unreachable,
-            Err(failure) if failure.code.as_deref() == Some("not_found") => {
+            Err(failure)
+                if failure
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.code == "not_found") =>
+            {
                 KillOutcome::AlreadyGone
             }
             Err(failure) => KillOutcome::Failed(failure.message),
@@ -409,7 +510,7 @@ impl TowerLink {
     ) -> Result<serde_json::Value, Failure> {
         let idempotent = matches!(
             method,
-            "session.kill" | "session.tags.patch" | "session.attention.clear"
+            "agent.get" | "session.kill" | "session.tags.patch" | "session.attention.clear"
         );
         let mut retried = false;
         loop {
@@ -426,10 +527,8 @@ impl TowerLink {
             // request already on a healthy socket.
             match connection.handle().call(method, &params).await {
                 Ok(result) => {
-                    return serde_json::to_value(result).map_err(|e| Failure {
-                        unreachable: false,
-                        code: None,
-                        message: format!("`{method}` answered unreadably: {e}"),
+                    return serde_json::to_value(result).map_err(|e| {
+                        Failure::other(format!("`{method}` answered unreadably: {e}"))
                     });
                 }
                 Err(error @ (Error::NotSent(_) | Error::Disconnected(_))) => {
@@ -1304,6 +1403,7 @@ mod tests {
     struct MockTower {
         socket: std::path::PathBuf,
         calls: Arc<Mutex<Vec<serde_json::Value>>>,
+        replies: Arc<Mutex<HashMap<&'static str, serde_json::Value>>>,
         delayed_open: Arc<Mutex<Option<DelayedOpen>>>,
         snapshots: Arc<tokio::sync::Semaphore>,
         _dir: tempfile::TempDir,
@@ -1324,6 +1424,8 @@ mod tests {
             let socket = dir.path().join("towerd.sock");
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             let calls = Arc::new(Mutex::new(Vec::new()));
+            let replies = Arc::new(Mutex::new(HashMap::new()));
+            let responses = replies.clone();
             let delayed_open = Arc::new(Mutex::new(None::<DelayedOpen>));
             let snapshots = Arc::new(tokio::sync::Semaphore::new(1));
             let delay = delayed_open.clone();
@@ -1336,6 +1438,7 @@ mod tests {
                     let (snapshot, pushed) = (snapshot.clone(), pushed.clone());
                     let (delay, permits) = (delay.clone(), permits.clone());
                     let (recorded, hung) = (recorded.clone(), hung.clone());
+                    let responses = responses.clone();
                     tokio::spawn(async move {
                         let mut reader = tokio::io::BufReader::new(stream);
                         let mut answered = 0;
@@ -1383,7 +1486,12 @@ mod tests {
                                 }}),
                                 _ => serde_json::json!({"result": {}}),
                             };
-                            let mut reply = body;
+                            let mut reply = responses
+                                .lock()
+                                .unwrap()
+                                .get(method.as_str())
+                                .cloned()
+                                .unwrap_or(body);
                             reply["jsonrpc"] = "2.0".into();
                             reply["id"] = request["id"].clone();
                             let write = reader.get_mut();
@@ -1408,6 +1516,7 @@ mod tests {
             Self {
                 socket,
                 calls,
+                replies,
                 delayed_open,
                 snapshots,
                 _dir: dir,
@@ -1499,6 +1608,109 @@ mod tests {
         // The mock advertises no concurrency capability.
         assert_eq!(tower.calls("hello"), 1);
         follower.abort();
+    }
+
+    #[tokio::test]
+    async fn plain_resume_recovers_only_the_matching_live_tower_terminal() {
+        // Lose the first verification reply. Only the read may be repeated.
+        let tower = MockTower::start(vec![], vec![], &["agent.get"]);
+        let link = tower.link();
+        let spec = OpenSpec {
+            agent: crate::agent::AgentKind::Codex,
+            cwd: "~/work".into(),
+            resume: Some(("c-1".into(), false)),
+            worktree: None,
+        };
+        let mut owner = record("ag-existing", "idle", "owned");
+        owner["harness"] = "codex".into();
+        owner["mode"] = "app-server".into();
+        owner["protocol"] = "terminal".into();
+        tower.replies.lock().unwrap().extend([
+            (
+                "session.open",
+                serde_json::json!({"error": {
+                    "code":-32000,"message":"Conversation already registered",
+                    "data":{"code":"already_managed","id":"ag-existing"}
+                }}),
+            ),
+            ("agent.get", serde_json::json!({"result":owner})),
+        ]);
+
+        let plan = link.resume(spec.clone()).await.unwrap();
+        let ResumePlan::Running {
+            session_name,
+            attach,
+        } = plan
+        else {
+            panic!("an already running terminal reuses its binding")
+        };
+        assert_eq!(session_name, "ag-existing");
+        assert_eq!(attach.argv, link.attach_argv("ag-existing"));
+        let calls = tower.calls.lock().unwrap().clone();
+        assert_eq!(calls[2]["method"], "agent.get");
+        assert_eq!(calls[2]["params"]["id"], "ag-existing");
+        assert_eq!(tower.calls("session.open"), 1);
+
+        // Restarts and forks must retain the daemon's refusal.
+        let mut fork = spec.clone();
+        fork.resume.as_mut().unwrap().1 = true;
+        for attempt in [link.open(spec.clone()).await, link.open(fork).await] {
+            assert!(
+                attempt
+                    .err()
+                    .expect("open must refuse")
+                    .to_string()
+                    .contains("already_managed")
+            );
+        }
+        assert_eq!(tower.calls("agent.get"), 2);
+
+        let refuses = async |record: serde_json::Value, reason: &str| {
+            tower
+                .replies
+                .lock()
+                .unwrap()
+                .insert("agent.get", serde_json::json!({"result":record}));
+            let error = link
+                .resume(spec.clone())
+                .await
+                .err()
+                .expect("unsafe attach")
+                .to_string();
+            assert!(
+                error.contains(reason) && error.contains("ag-existing"),
+                "{reason}: {error}"
+            );
+        };
+        for (field, value, reason) in [
+            ("/ownership", "registered".into(), "external"),
+            ("/id", "ag-other".into(), "identity"),
+            ("/native_session_id", "different-thread".into(), "identity"),
+            ("/harness", "claude".into(), "identity"),
+            ("/status", "exited".into(), "tower-cli get ag-existing"),
+            ("/protocol", "api".into(), "terminal"),
+            ("/mode", "native".into(), "mode"),
+            ("/caps/attach", false.into(), "attach"),
+            ("/pool_session", serde_json::Value::Null, "terminal"),
+        ] {
+            let mut other = owner.clone();
+            *other.pointer_mut(field).unwrap() = value;
+            refuses(other, reason).await;
+        }
+        let mut ended = owner.clone();
+        ended["status"] = "exited".into();
+        ended["caps"]["resume"] = true.into();
+        refuses(ended.clone(), "Retry resuming").await;
+        ended["ownership"] = "registered".into();
+        ended["status"] = "lost".into();
+        refuses(ended, "expires").await;
+        let stopping = SessionKey::from_launcher_pid(launcher_key("ag-existing"));
+        link.presumed_dead
+            .lock()
+            .unwrap()
+            .insert(stopping.clone(), Instant::now());
+        refuses(owner, "closing").await;
+        assert!(link.presumed_dead.lock().unwrap().contains_key(&stopping));
     }
 
     #[tokio::test]
@@ -1655,6 +1867,44 @@ mod tests {
         until("replacement snapshot", || link.owns("ag-1")).await;
         assert_eq!(tower.calls("hello"), 2);
         link.stop();
+    }
+
+    #[test]
+    fn dashboard_keeps_the_attach_window_while_only_tower_reconnects() {
+        use crate::app::App;
+        use crate::backend::{Backend, ConnState, RemoteBackend, Transport};
+        use crate::terminal::WindowId;
+
+        let (remote, _, _) = RemoteBackend::build_with(
+            &Transport::LocalSocket(Default::default()),
+            HostId("box".into()),
+            true,
+        );
+        let link = remote.tower.clone().unwrap();
+        let snapshot = || {
+            Event::Snapshot(vec![
+                serde_json::from_value(record("ag-1", "idle", "owned")).unwrap(),
+            ])
+        };
+        link.apply(snapshot(), &mut HashMap::new());
+        remote.simulate_link_for_tests(ConnState::Connected, true);
+        let mut app = App::new();
+        app.capabilities.floating_sessions = true;
+        app.backends.push(Backend::Remote(remote));
+        let previous = link.rows();
+        let window = WindowId::from(777u64);
+        app.record_window_binding(link.host.clone(), "ag-1".into(), window.clone(), "attach");
+
+        link.lost();
+        assert!(app.reap_departed_windows(&previous).is_empty());
+        link.apply(snapshot(), &mut HashMap::new());
+        assert_eq!(
+            app.window_id_for_session(&link.rows()[0]),
+            Some(window.clone())
+        );
+
+        link.apply(Event::Removed("ag-1".into()), &mut HashMap::new());
+        assert_eq!(app.reap_departed_windows(&previous), vec![window]);
     }
 
     #[tokio::test]

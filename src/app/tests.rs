@@ -3904,11 +3904,10 @@ fn a_detached_row_draws_dim() {
 // Host upgrades, and the restore they owe
 // =============================================================================
 
-/// Two rows can both be "no window here" for opposite reasons: free to take, or
 /// The two refusals the server upgrade owes the user, and the one case it lets
 /// through.
 ///
-/// Both come from the same fact: the upgrade ends every session on the host and
+/// Both come from the same fact: the upgrade ends every session in its pool and
 /// brings each one back as a window *here*. A session that isn't resting would
 /// lose work to that, and one another terminal holds would be taken from
 /// whoever is using it rather than handed back.
@@ -3998,6 +3997,66 @@ fn an_upgrade_refuses_a_busy_host_and_one_held_by_another_client() {
     let d = TestDashboard::new(120, 12);
     assert_eq!(d.app.upgrade_blocker(&host), None);
     assert!(d.app.upgrade_restore_list(&host).is_empty());
+}
+
+#[test]
+fn miao_server_upgrade_only_considers_sessions_in_its_own_pool() {
+    use crate::state::HostId;
+
+    let host = HostId("box".into());
+    let row = |pid, pool: Option<&str>, status, attached| LauncherState {
+        host: host.clone(),
+        pool_session: pool.map(str::to_owned),
+        attached: Some(attached),
+        launch_id: None,
+        window_id: None,
+        ..session(pid, "~/work", status)
+    };
+    let mut d = TestDashboard::new(120, 12);
+    d.set_sessions(vec![
+        row(1, Some("cm-1"), SessionStatus::Idle, false),
+        // Tower assigns synthetic keys in the high half of the pid space.
+        row(0x8000_0001, Some("tower-1"), SessionStatus::Active, true),
+        row(0x8000_0002, Some("tower-2"), SessionStatus::Idle, true),
+        // The host also reports launchers started outside either pool.
+        row(2, None, SessionStatus::Active, false),
+    ]);
+
+    assert_eq!(d.app.upgrade_blocker(&host), None);
+    let restores = d.app.upgrade_restore_list(&host);
+    assert_eq!(
+        restores
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["sess-1"]
+    );
+}
+
+#[test]
+fn miao_server_upgrade_preserves_a_tower_attach_window() {
+    use crate::state::HostId;
+
+    let host = HostId("box".into());
+    let tower = LauncherState {
+        host: host.clone(),
+        pool_session: Some("tower-1".to_owned()),
+        window_id: None,
+        ..session(0x8000_0001, "~/work", SessionStatus::Idle)
+    };
+    let mut d = TestDashboard::new(120, 12);
+    d.app.capabilities.floating_sessions = true;
+    let window = WindowId::from(777u64);
+    d.app
+        .record_window_binding(host.clone(), "tower-1".into(), window.clone(), "attach");
+    // Suspending a host during the upgrade removes its backend until it redials.
+    d.app.upgrading.insert(host);
+    assert!(
+        d.app
+            .reap_departed_windows(std::slice::from_ref(&tower))
+            .is_empty()
+    );
+    assert_eq!(d.app.window_id_for_session(&tower), Some(window));
 }
 
 /// The two things standing between a restore and a duplicated session, both
@@ -5936,6 +5995,44 @@ fn reap_departed_windows_covers_remote_attach_pane() {
         vec![WindowId::from(777u64)]
     );
     assert!(d.app.window_bindings.is_empty());
+}
+
+#[test]
+fn seed_preserves_tower_panes_on_a_pooled_host_named_local() {
+    use crate::state::{HostId, WindowBinding};
+
+    let mut d = TestDashboard::new(120, 10);
+    d.app.terminal_identity = Some("zellij:here".into());
+    d.app.capabilities.floating_sessions = true;
+    let host = HostId::local();
+    let binding = |pid, window: u64, token: &str, terminal: &str| WindowBinding {
+        launcher_pid: pid,
+        window_id: WindowId::from(window),
+        token: token.into(),
+        attach_id: Some(format!("attach-{token}")),
+        host: host.0.clone(),
+        terminal: Some(terminal.into()),
+    };
+    let mine = binding(0x8000_0001, 101, "ag-here", "zellij:here");
+    let foreign = binding(0x8000_0002, 202, "ag-there", "zellij:there");
+    d.app
+        .seed_window_bindings(vec![mine.clone(), foreign.clone()]);
+    assert_eq!(
+        d.app.window_bindings.window_for(&host, &mine.token),
+        Some(&mine.window_id)
+    );
+    assert_eq!(
+        d.app.window_bindings.attach_id_for(&host, &mine.token),
+        mine.attach_id.as_deref()
+    );
+    assert!(
+        d.app
+            .window_bindings
+            .window_for(&host, &foreign.token)
+            .is_none()
+    );
+    assert_eq!(d.app.foreign_bindings, vec![foreign]);
+    assert!(d.app.reap_window_queue.is_empty());
 }
 
 #[test]

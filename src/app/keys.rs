@@ -918,17 +918,16 @@ impl App {
         })
     }
 
-    /// Resume a picker candidate unless this host already manages that agent's
-    /// conversation. Check at selection time: the owner can appear after the
-    /// list was fetched. Restart has its own action and cleanup sequence.
+    /// Check ownership again at selection time. Tower can reattach a running
+    /// owner even when its row appeared after the picker was opened.
     pub(super) fn resume_action(&mut self, host: HostId, c: ResumeCandidate) -> Option<Action> {
+        let backend = self.backend_for(&host);
         if self.sessions.iter().any(|s| {
             s.host == host
                 && s.agent == c.agent
                 && s.session_id.as_deref() == Some(c.session_id.as_str())
-        }) || self
-            .backend_for(&host)
-            .is_some_and(|backend| backend.manages_conversation(c.agent, &c.session_id))
+                && backend.is_none_or(|b| !b.can_reuse_owner(s))
+        }) || backend.is_some_and(|b| b.blocks_resume(c.agent, &c.session_id))
         {
             self.set_status(
                 format!(

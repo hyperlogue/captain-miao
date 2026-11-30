@@ -275,6 +275,12 @@ the host's Tower endpoint, configured in `$XDG_CONFIG_HOME/tower/config.toml`
 (default `~/.config/tower/config.toml`). Direct-local Tower uses Miao's
 **Codex connection** and **Codex endpoint** settings.
 
+On a pooled host using Tower, selecting a conversation already running in a
+Tower terminal focuses its window or attaches a new window to the same
+worker. If another launcher registered the conversation, Miao shows its Tower
+ID and status. For Codex, Tower reports the session mode. The detail panel
+shows connection status as unavailable when Tower supplies no health report.
+
 Trying Tower changes nothing about sessions already running: they are only
 marked, never stopped or restarted unless you ask. Unset the variable to return
 to the built-in launcher and `miao-server`. Those sessions are then unmarked and

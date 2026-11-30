@@ -4198,16 +4198,22 @@ impl App {
             if self.foreign_terminal(s).is_some() {
                 continue;
             }
+            // Tower keeps its workers through a miao-server upgrade. Its own
+            // subscription can also reconnect while miao-server stays online.
+            let backend = self.backend_for(&s.host);
+            if crate::backend::is_tower_key(&s.key())
+                && (self.upgrading.contains(&s.host)
+                    || matches!(backend, Some(Backend::Remote(remote)) if !remote.tower_reported()))
+            {
+                continue;
+            }
             // A departed row on a host that is merely *unreachable* is not
             // evidence the session died: a disconnect clears the mirror (every
             // row departs) while the pooled session and its local attach window
             // live on, and reconnect brings the row back. A host that's gone
             // from the configuration entirely can't bring anything back, so its
             // orphaned window is reaped.
-            if self
-                .backend_for(&s.host)
-                .is_some_and(|b| !b.conn_state().is_connected())
-            {
+            if backend.is_some_and(|b| !b.conn_state().is_connected()) {
                 continue;
             }
             // Only windows the dashboard itself created are reaped, and the
@@ -4238,15 +4244,9 @@ impl App {
     /// which diffs against the live terminal snapshot. Idempotent; called once
     /// before the first reload.
     ///
-    /// The `launcher_pid` liveness gate applies to **local** bindings only:
-    /// `is_process_alive` probes the *local* process table, so it's meaningful
-    /// only for a local launcher pid. A remote binding's `launcher_pid` lives on
-    /// another host — checking it here would (almost) always read "dead" and drop
-    /// the binding, so a restarted dashboard would forget it already has an attach
-    /// window and spawn a *second* `ssh … attach`, which libshpool rejects with
-    /// "already has a terminal attached". Remote bindings are therefore re-seeded
-    /// unconditionally and left to `prune_dead` (the correct liveness signal for
-    /// them: whether their local attach window still exists).
+    /// Probe only real local launcher PIDs. For remote processes and Tower's
+    /// synthetic session keys, the terminal snapshot tells us whether the
+    /// attach window survived the dashboard restart.
     pub(super) fn seed_window_bindings_from_disk(&mut self) {
         let entries: Vec<state::WindowBinding> =
             state::read_json(&state::window_bindings_path()).unwrap_or_default();
@@ -4272,7 +4272,9 @@ impl App {
     pub(super) fn seed_window_bindings(&mut self, entries: Vec<state::WindowBinding>) {
         for b in entries {
             let host = HostId(b.host.clone());
-            let alive = !host.is_local() || state::is_process_alive(b.launcher_pid);
+            let alive = !host.is_local()
+                || crate::backend::is_tower_key(&SessionKey::from_launcher_pid(b.launcher_pid))
+                || state::is_process_alive(b.launcher_pid);
             if b.terminal != self.terminal_identity {
                 // Foreign terminal: preserve a live one for persistence; drop a
                 // dead-local-pid one (it resolves nothing in any terminal). Never
@@ -4639,11 +4641,21 @@ impl App {
     // Host upgrades
     // =============================================================================
 
+    /// The sessions stopped by `miao-server daemon stop --force`.
+    fn server_pool_sessions<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> impl Iterator<Item = &'a LauncherState> {
+        self.sessions.iter().filter(move |s| {
+            &s.host == host && s.pool_session.is_some() && !crate::backend::is_tower_key(&s.key())
+        })
+    }
+
     /// Why this host's server cannot be upgraded right now, phrased for the
     /// panel — `None` when it can.
     ///
     /// Two refusals, and they are the same rule seen from two sides: an upgrade
-    /// ends every session on the host and brings each one back as a window
+    /// ends every session in the server's pool and brings each one back as a window
     /// *here*. A session that isn't resting would lose work to that, and a
     /// session another terminal is attached to would be taken from whoever is
     /// using it rather than restored to them.
@@ -4651,13 +4663,15 @@ impl App {
     /// Eligibility is [`LauncherState::is_restartable`]. Explicit session
     /// restarts can interrupt work; server upgrades still require rest.
     pub(super) fn upgrade_blocker(&self, host: &HostId) -> Option<String> {
-        let mine: Vec<&LauncherState> = self.sessions.iter().filter(|s| &s.host == host).collect();
-        let busy = mine.iter().filter(|s| !s.is_restartable()).count();
+        let busy = self
+            .server_pool_sessions(host)
+            .filter(|s| !s.is_restartable())
+            .count();
         if busy > 0 {
             return Some(format!("{busy} {} not idle", plural_sessions(busy)));
         }
-        let held = mine
-            .iter()
+        let held = self
+            .server_pool_sessions(host)
             .filter(|s| self.detached_kind(s) == Some(format::Detached::HeldElsewhere))
             .count();
         if held > 0 {
@@ -4678,9 +4692,7 @@ impl App {
     /// is nothing to resume it *to*. The gate already refuses such a host (a
     /// session that young is `Starting`, which is not idle), so this is a belt.
     pub(super) fn upgrade_restore_list(&self, host: &HostId) -> Vec<RestoreSpec> {
-        self.sessions
-            .iter()
-            .filter(|s| &s.host == host)
+        self.server_pool_sessions(host)
             .filter_map(|s| {
                 Some(RestoreSpec {
                     agent: s.agent,
