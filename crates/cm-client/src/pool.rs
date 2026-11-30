@@ -129,7 +129,7 @@ pub fn list(json: bool) -> Result<()> {
 /// resurrection guard below is never forceable, since attaching to a dead name
 /// would silently mint a bare login shell wearing it, which nobody can mean.
 pub fn attach(name: String, force: bool) -> Result<()> {
-    let sessions = pool_list_sessions()?;
+    let sessions = cm_core::state::list_pool_for_attach(&name, force, pool_list_sessions)?;
     let Some(session) = sessions.iter().find(|s| s.name == name) else {
         // Don't fall through to libshpool on an unknown name: it would *create*
         // a bare login shell for it, leaving a stray pool session.

@@ -123,7 +123,7 @@ impl HostEditState {
             return;
         };
         let focus = if row.is_local && !focus.visible_for(row) {
-            if row.codex.is_some() {
+            if HostField::CodexMode.visible_for(row) {
                 HostField::CodexMode
             } else {
                 HostField::ShellCommand
@@ -240,6 +240,22 @@ pub(crate) struct HostRow {
 }
 
 impl HostRow {
+    // Local rows use this bit for the active pool backend. SSH rows use the
+    // draft preference, so toggling Tower updates the form before saving it.
+    fn tower_codex(&self) -> bool {
+        self.tower && (self.is_local || (!self.is_socket && crate::tower::enabled()))
+    }
+
+    fn codex_mode_label(&self) -> &str {
+        if self.tower_codex() {
+            "app-server (Tower)"
+        } else {
+            self.codex
+                .as_ref()
+                .map_or("Unavailable", |c| c.mode.label())
+        }
+    }
+
     pub(in crate::app) fn work_tab_command(&self) -> Option<String> {
         let command = self.shell_command.text();
         (!command.trim().is_empty()).then(|| command.to_owned())
@@ -349,11 +365,14 @@ impl HostField {
             Self::Forwards => !row.is_local && !row.is_socket && row.config().is_some(),
             Self::ShellCommand => !row.is_socket,
             Self::Tower | Self::Options => !row.is_local && !row.is_socket,
-            Self::CodexMode => row.codex.is_some(),
-            Self::CodexEndpoint => row
-                .codex
-                .as_ref()
-                .is_some_and(|config| !config.mode.is_native()),
+            Self::CodexMode => row.tower_codex() || row.codex.is_some(),
+            Self::CodexEndpoint => {
+                !row.tower_codex()
+                    && row
+                        .codex
+                        .as_ref()
+                        .is_some_and(|config| !config.mode.is_native())
+            }
             _ => !row.is_local,
         }
     }
@@ -906,15 +925,10 @@ impl App {
             }
         }
         let mut codex = heading("Codex");
-        field(
-            &mut codex,
-            "Mode",
-            row.codex
-                .as_ref()
-                .map(|c| c.mode.label().to_owned())
-                .unwrap_or_else(|| "Unavailable".into()),
-        );
-        if HostField::CodexEndpoint.visible_for(row) {
+        field(&mut codex, "Mode", row.codex_mode_label().to_owned());
+        if row.tower_codex() {
+            field(&mut codex, "Endpoint", "Host Tower configuration".into());
+        } else if HostField::CodexEndpoint.visible_for(row) {
             field(
                 &mut codex,
                 "Endpoint",
@@ -924,7 +938,9 @@ impl App {
                 },
             );
         }
-        if let Some(error) = &row.codex_error {
+        if !row.tower_codex()
+            && let Some(error) = &row.codex_error
+        {
             host_detail_field(
                 &mut codex,
                 "Status",
@@ -1195,10 +1211,9 @@ impl App {
                     HostField::Clipboard => {
                         vec![vec![Span::raw(if r.clipboard { "[on]" } else { "[off]" })]]
                     }
-                    HostField::CodexMode => vec![vec![Span::raw(format!(
-                        "[{}]",
-                        r.codex.as_ref().unwrap().mode.label()
-                    ))]],
+                    HostField::CodexMode => {
+                        vec![vec![Span::raw(format!("[{}]", r.codex_mode_label()))]]
+                    }
                     HostField::CodexEndpoint => {
                         text_field_lines(&r.codex_endpoint, focused, value_w)
                     }
@@ -1225,7 +1240,7 @@ impl App {
                 };
                 form_lines.extend(field_rows(field, values));
             }
-            if r.is_local && r.codex.is_none() {
+            if r.is_local && !r.tower_codex() && r.codex.is_none() {
                 form_lines.push(Line::from(
                     r.codex_error
                         .clone()
@@ -1280,7 +1295,11 @@ impl App {
             );
             // Keep contextual help outside the scrolled fields, including when
             // a long value fills the form or the terminal is resized.
-            if let Some(hint) = state.message.as_deref().or_else(|| host_field_hint(focus)) {
+            if let Some(hint) = state
+                .message
+                .as_deref()
+                .or_else(|| host_field_hint(focus, r))
+            {
                 let hint = crate::backend::host_text_safe(hint);
                 let hints: Vec<_> = wrap_ranges(&hint, inner.width as usize)
                     .into_iter()
@@ -1567,9 +1586,13 @@ impl App {
                         EditOrigin::Added => None,
                     });
                     let action = config
-                        .filter(|config| Some(config) != original)
+                        .filter(|config| !row.tower_codex() && Some(config) != original)
                         .map(|config| Action::ConfigureCodex {
-                            host: row.host(),
+                            host: if row.is_local {
+                                self.backends[0].host_id()
+                            } else {
+                                row.host()
+                            },
                             config,
                         });
                     state.edit = None;
@@ -1594,6 +1617,7 @@ impl App {
                     if let Some(config) = state
                         .rows
                         .get_mut(state.cursor)
+                        .filter(|r| !r.tower_codex())
                         .and_then(|r| r.codex.as_mut())
                     {
                         use cm_core::agents::codex::CodexMode;
@@ -1890,10 +1914,11 @@ impl App {
 
 /// Contextual help for the focused field. The form reserves a hint row even
 /// when a field needs no explanation, keeping its fields in the same cells.
-fn host_field_hint(field: HostField) -> Option<&'static str> {
+fn host_field_hint(field: HostField, row: &HostRow) -> Option<&'static str> {
     match field {
         // The label is a name. Nothing to explain.
         HostField::Label => None,
+        HostField::CodexMode if row.tower_codex() => Some("  Configured by Tower on this host"),
         HostField::CodexMode => Some("  Space toggle · affects launches and restarts"),
         HostField::CodexEndpoint => Some("  Unix socket; unix:// uses the default"),
         HostField::Target => Some("  ^t toggle ssh / socket"),

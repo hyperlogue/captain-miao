@@ -20,8 +20,11 @@ description = "captain-miao shared core: state, wire protocol, agent backends, l
 # carry none of it, and the dashboard turns it on through its dev-dependency.
 [features]
 test-support = []
+# Read the attachment PID reported by the pool protocol in the two attach clients.
+pool-client = ["dep:shpool-protocol"]
 
 [dependencies]
+shpool-protocol = { version = "0.4", optional = true }
 # `fs` is for `clipboard paste` alone: it streams the image to disk rather than
 # buffering up to the 128 MB cap in memory first.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "process", "signal", "fs"] }

@@ -66,7 +66,10 @@ pub(crate) struct TowerLink {
     host: HostId,
     via: Via,
     /// Live sessions by Tower id.
-    rows: Mutex<HashMap<String, LauncherState>>,
+    rows: Mutex<HashMap<String, TowerRow>>,
+    /// Shared with the host's row filter. An exit or new reservation settles
+    /// an optimistic kill even when Tower reuses the id for a resumed session.
+    pub(super) presumed_dead: Arc<Mutex<HashMap<SessionKey, Instant>>>,
     /// The event stream has delivered its first snapshot and is still up.
     mirrored: AtomicBool,
     dirty: Arc<AtomicBool>,
@@ -88,6 +91,17 @@ pub(crate) struct TowerLink {
     #[cfg(test)]
     probe_socket: OnceLock<PathBuf>,
     generation: AtomicU64,
+    next_row_lifetime: AtomicU64,
+}
+
+/// Keep the last host count beside the displayed bit. A hook or tag event
+/// may repeat that count while an attach or detach report is in flight.
+struct TowerRow {
+    state: LauncherState,
+    attach_count: u32,
+    revision: u64,
+    /// Changes on removal, an ended record, or a fresh subscription snapshot.
+    lifetime: u64,
 }
 
 /// The local socket a link connects to: the daemon's own under
@@ -181,6 +195,7 @@ impl TowerLink {
             host,
             via,
             rows: Mutex::default(),
+            presumed_dead: Arc::default(),
             mirrored: AtomicBool::new(false),
             dirty,
             log,
@@ -194,6 +209,7 @@ impl TowerLink {
             #[cfg(test)]
             probe_socket: OnceLock::new(),
             generation: AtomicU64::new(0),
+            next_row_lifetime: AtomicU64::new(0),
         })
     }
 
@@ -220,7 +236,12 @@ impl TowerLink {
     }
 
     pub(crate) fn rows(&self) -> Vec<LauncherState> {
-        self.rows.lock().unwrap().values().cloned().collect()
+        self.rows
+            .lock()
+            .unwrap()
+            .values()
+            .map(|row| row.state.clone())
+            .collect()
     }
 
     /// Whether the host's sessions are known: the stream is up and has
@@ -229,14 +250,38 @@ impl TowerLink {
         self.mirrored.load(Ordering::Relaxed)
     }
 
+    pub(super) fn confirmed_open(&self, id: &str) -> Option<super::PublishedOpen> {
+        if !self.reported() {
+            return None;
+        }
+        self.rows
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|row| super::PublishedOpen {
+                key: row.state.key(),
+                tower_lifetime: Some(row.lifetime),
+            })
+    }
+
     /// The Tower id of the session `key` names.
     pub(crate) fn id(&self, key: &SessionKey) -> Option<String> {
         self.rows
             .lock()
             .unwrap()
             .iter()
-            .find(|(_, row)| &row.key() == key)
+            .find(|(_, row)| &row.state.key() == key)
             .map(|(id, _)| id.clone())
+    }
+
+    pub(super) fn presume_attached(&self, key: &SessionKey, attached: bool) {
+        let mut rows = self.rows.lock().unwrap();
+        if let Some(row) = rows.values_mut().find(|r| &r.state.key() == key)
+            && row.state.attached != Some(attached)
+        {
+            row.state.attached = Some(attached);
+            self.dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Whether `name`, a row's pool session, is one of this Tower's.
@@ -254,7 +299,9 @@ impl TowerLink {
                 argv.extend([target.clone(), command]);
                 argv
             }
-            Via::Local => vec!["/bin/sh".into(), "-c".into(), command],
+            // The wrapper signals this PID when the pane closes. Keep it
+            // through the login-shell chain all the way to tower-cli.
+            Via::Local => vec!["/bin/sh".into(), "-c".into(), format!("exec {command}")],
         }
     }
 
@@ -271,7 +318,7 @@ impl TowerLink {
             .as_deref()
             .and_then(|name| spec.agent.worktree_args(Some(name)))
             .unwrap_or_default();
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "harness": harness.id(),
             "cwd": spec.cwd,
             "args": args,
@@ -281,16 +328,27 @@ impl TowerLink {
             })),
             "terminal": {"defer": true},
         });
+        let start = Instant::now();
+        if harness == tower_agents::Harness::Codex {
+            params["mode"] = "app-server".into();
+        }
         let opened = self
             .rpc("session.open", params)
             .await
             .map_err(|failure| anyhow::anyhow!("Tower on {}: {failure}", self.host))?;
+        tracing::debug!(
+            elapsed_us = start.elapsed().as_micros() as u64,
+            "Tower session.open confirmed"
+        );
         let id = opened
             .get("id")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Tower on {} returned no session id", self.host))?
             .to_string();
         self.log.info(format!("Tower reserved session {id}"));
+        if self.forget_kill(&id) {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
         Ok(LaunchPlan::AttachRemote {
             argv: self.attach_argv(&id),
             session_name: id,
@@ -779,25 +837,50 @@ impl TowerLink {
             Event::Snapshot(records) => {
                 rows.clear();
                 for record in records {
-                    if let Some(row) = self.row(record, since) {
+                    if let Some(row) = self.row(record, since, None) {
                         rows.insert(row.0, row.1);
                     }
                 }
+                self.presumed_dead.lock().unwrap().retain(|key, _| {
+                    !is_tower_key(key) || rows.values().any(|row| row.state.key() == *key)
+                });
                 self.mirrored.store(true, Ordering::Relaxed);
             }
             Event::Removed(id) => {
                 rows.remove(&id);
                 since.remove(&id);
+                self.forget_kill(&id);
             }
             Event::Record(record) => {
                 let id = record.id.clone();
-                match self.row(*record, since) {
-                    Some((id, row)) => rows.insert(id, row),
-                    None => rows.remove(&id),
-                };
+                let previous = rows.get(&id);
+                if previous.is_some_and(|old| record.revision < old.revision) {
+                    return;
+                }
+                if let Some((id, mut row)) =
+                    self.row(*record, since, previous.map(|row| row.lifetime))
+                {
+                    if let Some(old) = previous
+                        && old.attach_count == row.attach_count
+                    {
+                        row.state.attached = old.state.attached;
+                    }
+                    rows.insert(id, row);
+                } else {
+                    rows.remove(&id);
+                    self.forget_kill(&id);
+                }
             }
         }
         self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn forget_kill(&self, id: &str) -> bool {
+        self.presumed_dead
+            .lock()
+            .unwrap()
+            .remove(&SessionKey::from_launcher_pid(launcher_key(id)))
+            .is_some()
     }
 
     /// The row for a record, or `None` for one the dashboard does not list:
@@ -806,19 +889,30 @@ impl TowerLink {
         &self,
         record: AgentRecord,
         since: &mut HashMap<String, u64>,
-    ) -> Option<(String, LauncherState)> {
+        lifetime: Option<u64>,
+    ) -> Option<(String, TowerRow)> {
         if record.ownership != "owned" || matches!(record.status.as_str(), "exited" | "lost") {
             since.remove(&record.id);
             return None;
         }
-        let (id, attached) = (record.id.clone(), record.attach_count > 0);
+        let (id, attach_count, revision) =
+            (record.id.clone(), record.attach_count, record.revision);
         // The record's paths are already relative to the host's home.
         let mut row = crate::tower::row(record, "", since);
         row.launcher_pid = launcher_key(&id);
         row.pool_session = Some(id.clone());
-        row.attached = Some(attached);
+        row.attached = Some(attach_count > 0);
         row.host = self.host.clone();
-        Some((id, row))
+        Some((
+            id,
+            TowerRow {
+                state: row,
+                attach_count,
+                revision,
+                lifetime: lifetime
+                    .unwrap_or_else(|| self.next_row_lifetime.fetch_add(1, Ordering::Relaxed)),
+            },
+        ))
     }
 
     fn lost(&self) {
@@ -1209,7 +1303,7 @@ mod tests {
     /// unanswered. Every method it receives is recorded.
     struct MockTower {
         socket: std::path::PathBuf,
-        calls: Arc<Mutex<Vec<String>>>,
+        calls: Arc<Mutex<Vec<serde_json::Value>>>,
         delayed_open: Arc<Mutex<Option<DelayedOpen>>>,
         snapshots: Arc<tokio::sync::Semaphore>,
         _dir: tempfile::TempDir,
@@ -1251,7 +1345,7 @@ mod tests {
                             let request: serde_json::Value =
                                 serde_json::from_slice(&frame).unwrap();
                             let method = request["method"].as_str().unwrap().to_string();
-                            recorded.lock().unwrap().push(method.clone());
+                            recorded.lock().unwrap().push(request.clone());
                             if answered > 0
                                 && hangup.contains(&method.as_str())
                                 && hung.lock().unwrap().insert(method.clone())
@@ -1340,7 +1434,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|m| *m == method)
+                .filter(|request| request["method"] == method)
                 .count()
         }
     }
@@ -1378,10 +1472,25 @@ mod tests {
             resume: None,
             worktree: None,
         };
+        let reused = SessionKey::from_launcher_pid(launcher_key("ag-new"));
+        link.presumed_dead
+            .lock()
+            .unwrap()
+            .insert(reused.clone(), Instant::now());
         match link.open(spec).await.unwrap() {
             LaunchPlan::AttachRemote { session_name, .. } => assert_eq!(session_name, "ag-new"),
             LaunchPlan::SpawnLocal { .. } => panic!("a Tower session attaches"),
         }
+        assert!(!link.presumed_dead.lock().unwrap().contains_key(&reused));
+        assert!(
+            tower
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r["method"] == "session.open")
+                .all(|r| r["params"].get("mode").is_none())
+        );
         assert!(matches!(link.kill("ag-9").await, KillOutcome::AlreadyGone));
         assert!(
             link.set_flags("ag-1", SessionFlags::default()).await,
@@ -1390,6 +1499,41 @@ mod tests {
         // The mock advertises no concurrency capability.
         assert_eq!(tower.calls("hello"), 1);
         follower.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_codex_opens_and_continuations_always_select_app_server() {
+        let tower = MockTower::start(vec![], vec![], &[]);
+        let link = tower.link();
+        for resume in [None, Some(false), Some(true)] {
+            link.open(OpenSpec {
+                agent: crate::agent::AgentKind::Codex,
+                cwd: "~/work".into(),
+                resume: resume.map(|fork| ("saved-thread".into(), fork)),
+                worktree: None,
+            })
+            .await
+            .unwrap();
+        }
+        let calls = tower.calls.lock().unwrap();
+        let opens: Vec<_> = calls
+            .iter()
+            .filter(|call| call["method"] == "session.open")
+            .map(|call| &call["params"])
+            .collect();
+        assert_eq!(opens.len(), 3);
+        assert!(
+            opens
+                .iter()
+                .all(|p| p["mode"] == "app-server" && p["harness"] == "codex")
+        );
+        assert!(opens[0]["resume"].is_null());
+        for (params, fork) in opens[1..].iter().zip([false, true]) {
+            assert_eq!(
+                params["resume"],
+                serde_json::json!({"native_session_id":"saved-thread", "fork":fork})
+            );
+        }
     }
 
     #[tokio::test]
@@ -1514,6 +1658,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_flag_writes_reach_the_tower_that_owns_the_row() {
+        use crate::app::{App, Cursor, SessionFlag};
+        use crate::backend::{Backend, ConnState, RemoteBackend, Transport};
+
+        let tower = MockTower::start(vec![], vec![], &[]);
+        let link = tower.link();
+        let event = line(
+            "snapshot",
+            serde_json::json!({
+                "subscription_id": "s", "cursor": 1, "agents": [record("ag-1", "idle", "owned")],
+            }),
+        );
+        link.apply(super::event(&event).unwrap(), &mut HashMap::new());
+
+        let (mut remote, _, legacy_requests) = RemoteBackend::build(
+            &Transport::LocalSocket(Default::default()),
+            link.host.clone(),
+        );
+        Arc::get_mut(&mut remote).unwrap().tower = Some(link.clone());
+        remote.simulate_link_for_tests(ConnState::Connected, true);
+        let mut app = App::new();
+        app.backends.push(Backend::Remote(remote.clone()));
+        app.sessions = link.rows();
+        app.mark_dirty(Cursor::Top);
+        let key = app.selected_key().unwrap();
+        app.update_flags(key, Cursor::HoldIndex, |flags| flags.follow_up = true);
+        app.toggle_session_flag(SessionFlag::FollowUp);
+
+        until("dashboard attention acknowledgement", || {
+            !legacy_requests.is_empty() || tower.calls("session.attention.clear") > 0
+        })
+        .await;
+        assert!(legacy_requests.is_empty());
+        assert_eq!(tower.calls("session.tags.patch"), 1);
+        assert_eq!(tower.calls("session.attention.clear"), 1);
+
+        let stale = link.rows()[0].key();
+        link.apply(Event::Removed("ag-1".into()), &mut HashMap::new());
+        assert!(
+            !remote
+                .set_session_flags(stale, SessionFlags::default())
+                .await
+        );
+        assert!(legacy_requests.is_empty());
+    }
+
+    #[tokio::test]
     async fn an_absent_daemon_is_unreachable() {
         let dir = tempfile::tempdir().unwrap();
         let link = TowerLink::local(HostId("desk".into()), Arc::default(), Arc::default());
@@ -1546,6 +1737,69 @@ mod tests {
             Arc::default(),
             Arc::default(),
         )
+    }
+
+    #[test]
+    fn only_new_attachment_evidence_settles_a_tower_detach() {
+        let link = link();
+        let mut since = HashMap::new();
+        let mut push = |id, revision, count, status| {
+            let mut data = record(id, status, "owned");
+            data["revision"] = serde_json::json!(revision);
+            data["attach_count"] = serde_json::json!(count);
+            link.apply(
+                Event::Record(Box::new(serde_json::from_value(data).unwrap())),
+                &mut since,
+            );
+        };
+        push("ag-1", 10, 2, "working");
+        let row = link.rows().pop().unwrap();
+        link.presume_attached(&row.key(), false);
+        let attached = || {
+            link.rows()
+                .into_iter()
+                .find(|r| r.key() == row.key())
+                .unwrap()
+                .attached
+        };
+        push("ag-2", 20, 1, "idle");
+        push("ag-1", 12, 2, "idle");
+        push("ag-1", 11, 3, "working");
+        assert_eq!(attached(), Some(false));
+
+        // One of two terminals actually detached. The remaining holder wins.
+        push("ag-1", 13, 1, "idle");
+        assert_eq!(attached(), Some(true));
+        push("ag-1", 14, 0, "idle");
+        assert_eq!(attached(), Some(false));
+    }
+
+    #[test]
+    fn a_tower_exit_releases_the_kill_before_a_resume_reuses_its_id() {
+        use crate::backend::{RemoteBackend, Transport};
+        let (remote, _, _) = RemoteBackend::build_with(
+            &Transport::LocalSocket(Default::default()),
+            HostId("desk".into()),
+            true,
+        );
+        let link = remote.tower.as_ref().unwrap();
+        let mut since = HashMap::new();
+        let mut report = |status| {
+            let row = serde_json::from_value(record("ag-1", status, "owned")).unwrap();
+            link.apply(Event::Record(Box::new(row)), &mut since);
+        };
+        link.apply(Event::Snapshot(vec![]), &mut HashMap::new());
+        report("working");
+        let opening = link.confirmed_open("ag-1").unwrap();
+        report("idle");
+        assert_eq!(link.confirmed_open("ag-1"), Some(opening.clone()));
+        let key = remote.list_sessions()[0].key();
+        remote.presume_dead(&key);
+        assert!(remote.list_sessions().is_empty());
+        report("exited");
+        report("idle");
+        assert_eq!(remote.list_sessions()[0].key(), key);
+        assert_ne!(link.confirmed_open("ag-1"), Some(opening));
     }
 
     #[test]
@@ -1619,11 +1873,13 @@ mod tests {
         stdin: &[u8],
     ) -> std::process::Output {
         use std::io::Write;
-        // A login shell that runs its `-c` command.
+        // Keep the simulated account's login PATH private. A developer may
+        // already have tower-cli installed alongside the test toolchain.
         let shell = bin.join("login");
+        executable(&bin.join("env"), r#"exec /usr/bin/env "$@""#);
         executable(
             &shell,
-            r#"[ "$1" = -l ] && [ "$2" = -c ] && exec /bin/sh -c "$3""#,
+            r#"export PATH="${0%/*}"; [ "$1" = -l ] && [ "$2" = -c ] && exec /bin/sh -c "$3""#,
         );
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", script])

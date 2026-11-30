@@ -1,12 +1,23 @@
 # Codex execution modes
 
-Each execution host chooses how miao runs Codex. Open **Space h**, select the
+For the built-in launcher and direct-local Tower, each execution host chooses
+how miao runs Codex. Open **Space h**, select the
 host, press **e**, and edit **Codex connection** and **Codex endpoint**. The
 permanent **localhost** entry configures this machine, including when its
 sessions use the local pool.
 It cannot be removed or disconnected. Remote settings require a connected
 `miao-server` that supports the setting; an older server shows an explicit
 unavailable message.
+
+For Tower on SSH or pooled localhost, the panel shows **app-server (Tower)**.
+All daemon-backed Codex launches, resumes and forks use that mode. The picker
+reads the host's Tower endpoint from `$XDG_CONFIG_HOME/tower/config.toml`
+(default `~/.config/tower/config.toml`). Tower uses the standard Codex daemon
+when its `[codex]` table has no endpoint. To select an existing service,
+set `endpoint = "unix:///path/to/socket"` in that table. Run both host daemons
+with the same XDG config and Codex home so their paths agree. The picker asks
+for user threads that Tower can resume. With an older `miao-server`, it
+displays an upgrade message and continues listing other agents.
 
 The editor updates only `[codex]` in that host's
 `~/.config/captain-miao/config.toml` (or its XDG equivalent), preserving comments

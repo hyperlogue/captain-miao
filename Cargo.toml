@@ -3,6 +3,7 @@ members = ["crates/cm-core", "crates/cm-server", "crates/cm-client", "xtask"]
 exclude = ["vendor/libshpool"]
 
 [workspace.dependencies]
+tower-agents = { git = "https://github.com/hyperlogue/tower", rev = "239e6a49b69f27e120e195c69ca083353b74e71b" }
 tar = { version = "0.4", default-features = false }
 
 [patch.crates-io]
@@ -50,7 +51,7 @@ cm-core = { path = "crates/cm-core" }
 # Tower runs local sessions when `CAPTAIN_MIAO_TOWER` is set (src/tower.rs).
 # One revision for both, so the launcher and its contract cannot drift.
 tower-launcher = { git = "https://github.com/hyperlogue/tower", rev = "239e6a49b69f27e120e195c69ca083353b74e71b" }
-tower-agents = { git = "https://github.com/hyperlogue/tower", rev = "239e6a49b69f27e120e195c69ca083353b74e71b" }
+tower-agents.workspace = true
 tower-protocol = { git = "https://github.com/hyperlogue/tower", rev = "239e6a49b69f27e120e195c69ca083353b74e71b", features = ["framing"] }
 # The dashboard speaks to a host's Tower over its (forwarded) socket.
 tower-client = { git = "https://github.com/hyperlogue/tower", rev = "239e6a49b69f27e120e195c69ca083353b74e71b" }
@@ -99,6 +100,7 @@ lzma-rs = "0.3"
 # pinned to the same major, so this adds no compile.
 sha2 = "0.11"
 tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
 
 [features]
 default = ["remote"]

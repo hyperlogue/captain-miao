@@ -265,24 +265,19 @@ fn shpool_decode<T: DeserializeOwned, R: Read>(r: R) -> Result<T> {
     rmp_serde::from_read(r).context("decoding shpool frame")
 }
 
-/// The pool daemon's read-only `List`, as `session name → has a client
-/// attached`. One connection, no side effects.
+/// The pool daemon's read-only list, including the current attachment's PID.
 ///
 /// This is the *attach client's* reading, taken from a separate short-lived
 /// process, and it is only used for the busy pre-check below — where a sample
 /// is all there is. The daemon serves its own rows from [`ATTACHED`] instead.
-fn pool_attached_map() -> Result<HashMap<String, bool>> {
+fn pool_list_sessions() -> Result<Vec<shpool_protocol::Session>> {
     let stream =
         UnixStream::connect(pool_socket_path()).context("connecting to the pty pool socket")?;
     let _version: VersionHeader =
         shpool_decode(&stream).context("reading pool daemon version header")?;
     shpool_encode(&ConnectHeader::List, &stream).context("sending pool list request")?;
     let reply: ListReply = shpool_decode(&stream).context("reading pool session list")?;
-    Ok(reply
-        .sessions
-        .into_iter()
-        .map(|s| (s.name, matches!(s.status, SessionStatus::Attached)))
-        .collect())
+    Ok(reply.sessions)
 }
 
 /// `pool session name → a client is attached`, maintained from the pool
@@ -472,8 +467,13 @@ impl libshpool::SessionSpool for ModeSpool {
 
 /// Whether the named pool session currently has a client attached.
 /// `Ok(None)` = the pool has no such session.
-fn pool_session_attached(name: &str) -> Result<Option<bool>> {
-    Ok(pool_attached_map()?.get(name).copied())
+fn pool_session_attached(name: &str, force: bool) -> Result<Option<bool>> {
+    Ok(
+        cm_core::state::list_pool_for_attach(name, force, pool_list_sessions)?
+            .into_iter()
+            .find(|s| s.name == name)
+            .map(|s| matches!(s.status, SessionStatus::Attached)),
+    )
 }
 
 /// Pre-flight for a plain interactive reattach — never for the
@@ -513,9 +513,9 @@ fn guard_plain_reattach(name: &str, force: bool) -> cm_core::state::ReattachPrim
         }
         let states = crate::state::read_all_launcher_states();
         crate::state::find_live_pool_session(&states, name, crate::state::is_process_alive)
-            .map(cm_core::state::ReattachPrime::of)
+            .map(|s| (s.launcher_pid, cm_core::state::ReattachPrime::of(s)))
     });
-    let Some(prime) = live else {
+    let Some((launcher, prime)) = live else {
         eprintln!(
             "no live captain-miao session owns pool session {name:?} (it likely exited); \
              refusing to attach — attaching would resurrect the name as a bare shell. \
@@ -523,7 +523,7 @@ fn guard_plain_reattach(name: &str, force: bool) -> cm_core::state::ReattachPrim
         );
         std::process::exit(crate::state::ATTACH_EXIT_STALE);
     };
-    match pool_session_attached(name) {
+    match pool_session_attached(name, force) {
         // `force` means the caller has already decided to kick the other
         // client, so libshpool's own steal is allowed to run.
         Ok(Some(true)) if force => {
@@ -548,6 +548,11 @@ fn guard_plain_reattach(name: &str, force: bool) -> cm_core::state::ReattachPrim
             std::process::exit(crate::state::ATTACH_EXIT_STALE);
         }
         Ok(Some(false)) | Err(_) => {}
+    }
+    // The agent may have exited while the previous attachment released its lock.
+    if !crate::state::is_process_alive(launcher) {
+        eprintln!("the launcher for pool session {name:?} exited during reattachment");
+        std::process::exit(crate::state::ATTACH_EXIT_STALE);
     }
     prime
 }

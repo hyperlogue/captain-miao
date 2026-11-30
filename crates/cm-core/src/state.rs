@@ -396,6 +396,42 @@ pub const ATTACH_EXIT_BUSY: i32 = 43;
 /// silently creates a fresh shell wearing the `cm-…` name.
 pub const ATTACH_EXIT_STALE: i32 = 44;
 
+/// A pool `List` reports Attached while the retiring client's relay threads
+/// still hold the session lock. Give that handoff time to finish only when
+/// the kernel-reported peer has exited or the pool recorded its disconnect. A live or unidentified
+/// holder keeps the normal busy refusal; stealing remains explicit.
+#[cfg(feature = "pool-client")]
+pub fn list_pool_for_attach(
+    name: &str,
+    force: bool,
+    mut list: impl FnMut() -> anyhow::Result<Vec<shpool_protocol::Session>>,
+) -> anyhow::Result<Vec<shpool_protocol::Session>> {
+    use std::time::{Duration, Instant};
+    // The pool's supervisor wakes every 300 ms to join a disconnected relay.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let sessions = list()?;
+        let draining = !force
+            && sessions.iter().find(|s| s.name == name).is_some_and(|s| {
+                matches!(s.status, shpool_protocol::SessionStatus::Attached)
+                    && match s.attachments.as_slice() {
+                        // The hook records a detach before releasing the lock.
+                        [] => s
+                            .last_connected_at_unix_ms
+                            .zip(s.last_disconnected_at_unix_ms)
+                            .is_some_and(|(connected, disconnected)| disconnected >= connected),
+                        clients => clients
+                            .iter()
+                            .all(|client| client.pid > 0 && !is_process_alive(client.pid as u32)),
+                    }
+            });
+        if !draining || Instant::now() >= deadline {
+            return Ok(sessions);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// The live captain-miao session bound to pool session `name`: a state file
 /// carrying `pool_session == name` whose launcher process is still alive.
 /// `alive` is injected ([`is_process_alive`] in production) so the policy is
@@ -1451,6 +1487,9 @@ pub struct WindowBinding {
     pub host: String,
     pub launcher_pid: u32,
     pub token: String,
+    /// Unique to the window opening that produced this binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_id: Option<String>,
     /// The terminal-instance identity of the dashboard that recorded this binding
     /// (from [`crate::terminal::current_terminal_identity`]). A binding is only
     /// resolved, validated, or pruned by a dashboard whose own identity matches;
@@ -1552,6 +1591,9 @@ pub struct DetachReport {
     pub host: String,
     /// The session's binding token — its `pool_session` name.
     pub token: String,
+    /// Identifies this opening of the session. Older wrappers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_id: Option<String>,
     /// The attach command's exit status. `None` from a reporter that predates
     /// the field (or couldn't determine one), which reads as "unknown" and is
     /// treated as a clean end.
@@ -1580,8 +1622,14 @@ fn detach_report_path(dir: &Path, reporter_pid: u32) -> PathBuf {
 /// Drop the sentinel for `(host, token)`. Best-effort by nature: the report is
 /// a courtesy that makes the dashboard prompt, and the periodic prune is what
 /// makes it *correct*, so a failure here costs latency and nothing else.
-pub fn write_detach_report(host: &str, token: &str, status: Option<i32>, held_secs: Option<u64>) {
-    write_detach_report_in(&sessions_dir(), host, token, status, held_secs);
+pub fn write_detach_report(
+    host: &str,
+    token: &str,
+    attach_id: Option<String>,
+    status: Option<i32>,
+    held_secs: Option<u64>,
+) {
+    write_detach_report_in(&sessions_dir(), host, token, attach_id, status, held_secs);
 }
 
 /// [`write_detach_report`] against an explicit directory, so the round trip is
@@ -1590,6 +1638,7 @@ fn write_detach_report_in(
     dir: &Path,
     host: &str,
     token: &str,
+    attach_id: Option<String>,
     status: Option<i32>,
     held_secs: Option<u64>,
 ) {
@@ -1598,6 +1647,7 @@ fn write_detach_report_in(
     let report = DetachReport {
         host: host.to_string(),
         token: token.to_string(),
+        attach_id,
         status,
         held_secs,
     };
@@ -1852,6 +1902,48 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(feature = "pool-client")]
+    fn pool_handoff_waits_only_for_a_retiring_client() {
+        use shpool_protocol::SessionStatus;
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let exited = child.id();
+        child.wait().unwrap();
+        let live = std::process::id();
+        let session = |pids: &[u32], disconnected: Option<i64>, status| {
+            serde_json::from_value(serde_json::json!({
+                "name": "pool", "status": status,
+                "last_connected_at_unix_ms": 10, "last_disconnected_at_unix_ms": disconnected,
+                "attachments": pids.iter().map(|pid| serde_json::json!({"pid": pid})).collect::<Vec<_>>(),
+            })).unwrap()
+        };
+        for (force, pids, disconnected, expected_reads) in [
+            (false, vec![exited], None, 3),
+            (false, vec![live], None, 1),
+            (true, vec![exited], None, 1),
+            (false, vec![], None, 1),
+            (false, vec![], Some(9), 1),
+            (false, vec![], Some(11), 3),
+            (false, vec![0], None, 1),
+        ] {
+            let mut reads = 0;
+            let rows = list_pool_for_attach("pool", force, || {
+                reads += 1;
+                Ok(vec![if reads < 3 {
+                    session(&pids, disconnected, SessionStatus::Attached)
+                } else {
+                    session(&[], Some(11), SessionStatus::Disconnected)
+                }])
+            })
+            .unwrap();
+            assert_eq!(reads, expected_reads);
+            assert_eq!(
+                matches!(rows[0].status, SessionStatus::Disconnected),
+                expected_reads == 3
+            );
+        }
+    }
+
     /// The attach-guard predicate: only a state file whose `pool_session`
     /// matches AND whose launcher pid is alive counts — a matching name on a
     /// dead launcher is exactly the resurrection case the guard exists for.
@@ -2034,10 +2126,18 @@ mod tests {
             drain_detach_reports_in(&dir).is_empty(),
             "no dir, no reports"
         );
-        write_detach_report_in(&dir, "box", "cm-claude-7-1", Some(0), Some(42));
+        write_detach_report_in(
+            &dir,
+            "box",
+            "cm-claude-7-1",
+            Some("first".into()),
+            Some(0),
+            Some(42),
+        );
         assert_eq!(
             drain_detach_reports_in(&dir),
             vec![DetachReport {
+                attach_id: Some("first".into()),
                 host: "box".into(),
                 token: "cm-claude-7-1".into(),
                 status: Some(0),
@@ -2049,7 +2149,7 @@ mod tests {
         // A torn write is removed rather than re-read forever, and doesn't take
         // a good sentinel down with it.
         std::fs::write(dir.join("detach-999999.flag"), b"{ truncated").unwrap();
-        write_detach_report_in(&dir, "box", "cm-2", Some(255), Some(1));
+        write_detach_report_in(&dir, "box", "cm-2", None, Some(255), Some(1));
         let drained = drain_detach_reports_in(&dir);
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].token, "cm-2");
@@ -2057,7 +2157,7 @@ mod tests {
 
         // The sentinel must stay invisible to the state-file reader: it shares
         // the sessions dir with `{pid}.json`, and a `.flag` is not a session.
-        write_detach_report_in(&dir, "box", "cm-3", None, None);
+        write_detach_report_in(&dir, "box", "cm-3", None, None, None);
         let jsons = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -2146,6 +2246,7 @@ mod tests {
     #[test]
     fn bell_target_matches_only_same_terminal_local_binding() {
         let bind = |win: &str, host: &str, pid: u32, term: Option<&str>| WindowBinding {
+            attach_id: None,
             window_id: WindowId(win.into()),
             host: host.into(),
             launcher_pid: pid,

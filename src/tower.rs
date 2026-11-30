@@ -55,7 +55,7 @@ pub(crate) fn requested(args: &[String]) -> bool {
 }
 
 /// Where Tower keeps its records, inside captain-miao's own state.
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     state::state_dir().join("tower")
 }
 
@@ -70,16 +70,28 @@ pub(crate) fn has_records() -> bool {
     sessions_dir().is_dir()
 }
 
-fn local() -> io::Result<Local> {
-    let codex = cm_core::config::read_codex().unwrap_or_default();
+fn local(codex_endpoint: Option<String>) -> io::Result<Local> {
     Local::new(Embedding {
         helper: std::env::current_exe()?.to_string_lossy().into_owned(),
         state: root().to_string_lossy().into_owned(),
-        codex_endpoint: (codex.mode == CodexMode::AppServer)
-            .then(|| codex.socket_path().ok())
-            .flatten()
-            .map(|path| format!("unix://{}", path.display())),
+        codex_endpoint,
     })
+}
+
+/// Read the execution host's policy exactly once for this launch. Record
+/// management and other harnesses do not depend on the host's Codex settings.
+fn launch_runtime(agent: AgentKind) -> io::Result<(Local, Option<String>)> {
+    let codex = (agent == AgentKind::Codex)
+        .then(cm_core::config::read_codex)
+        .transpose()
+        .map_err(io::Error::other)?;
+    let mode = codex.as_ref().map(|c| c.mode.label().to_owned());
+    let endpoint = codex
+        .filter(|c| c.mode == CodexMode::AppServer)
+        .map(|c| c.socket_path().map(|p| format!("unix://{}", p.display())))
+        .transpose()
+        .map_err(io::Error::other)?;
+    Ok((local(endpoint)?, mode))
 }
 
 /// Answers the commands Tower's launcher and its agents send to this
@@ -103,16 +115,6 @@ fn agent(harness: Harness) -> AgentKind {
         .copied()
         .find(|agent| self::harness(*agent) == Some(harness))
         .unwrap_or(AgentKind::Unknown)
-}
-
-fn mode(agent: AgentKind) -> Option<String> {
-    (agent == AgentKind::Codex).then(|| {
-        match cm_core::config::read_codex().unwrap_or_default().mode {
-            CodexMode::Native => "native",
-            CodexMode::AppServer => "app-server",
-        }
-        .to_string()
-    })
 }
 
 /// The launch argv for `spec`: the same verb the older launcher uses, marked
@@ -229,12 +231,10 @@ pub(crate) async fn launch(agent: AgentKind, args: Vec<String>) -> anyhow::Resul
     let cwd = std::fs::canonicalize(&request.cwd)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or(request.cwd.clone());
-    let mode = mode(agent);
-
     let prepared = {
-        let (id, mode) = (id.clone(), mode.clone());
+        let id = id.clone();
         tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
-            let local = local()?;
+            let (local, mode) = launch_runtime(agent)?;
             let (resume, native_home) = match &request.resume {
                 // Tower's own lookup knows which home holds the conversation.
                 // One it cannot find may still be known to the agent.
@@ -279,7 +279,8 @@ pub(crate) async fn launch(agent: AgentKind, args: Vec<String>) -> anyhow::Resul
     };
     // The session is over: the dashboard lists live sessions only, and the
     // agent's own history is what a later resume reads.
-    let _ = tokio::task::spawn_blocking(move || local().and_then(|local| local.forget(&id))).await;
+    let _ =
+        tokio::task::spawn_blocking(move || local(None).and_then(|local| local.forget(&id))).await;
     match code {
         Ok(code) => std::process::exit(code),
         Err(error) => {
@@ -294,10 +295,12 @@ pub(crate) async fn launch(agent: AgentKind, args: Vec<String>) -> anyhow::Resul
 fn status(status: &str, phase: Option<&str>) -> SessionStatus {
     match status {
         "starting" => SessionStatus::Starting,
+        "working" if phase == Some("compacting") => SessionStatus::Compacting,
         "working" | "waiting_tool" => SessionStatus::Active,
         "compacting" => SessionStatus::Compacting,
         "waiting_approval" => SessionStatus::WaitingForApproval,
         "waiting_input" => SessionStatus::WaitingForDecision,
+        "idle" if phase == Some("compacted") => SessionStatus::Compacted,
         "idle" if phase == Some("background") => SessionStatus::BackgroundActive,
         "idle" => SessionStatus::Idle,
         _ => SessionStatus::Unknown,
@@ -340,14 +343,14 @@ pub(crate) fn rows(home: &str) -> Vec<LauncherState> {
     if !has_records() {
         return Vec::new();
     }
-    let (sessions, records) = match local().and_then(|local| Ok((live(&local)?, local.records()?)))
-    {
-        Ok(found) => found,
-        Err(error) => {
-            tracing::warn!("could not read Tower sessions: {error}");
-            return Vec::new();
-        }
-    };
+    let (sessions, records) =
+        match local(None).and_then(|local| Ok((live(&local)?, local.records()?))) {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!("could not read Tower sessions: {error}");
+                return Vec::new();
+            }
+        };
     let mut since = WORKING_SINCE.lock().unwrap();
     since.retain(|id, _| sessions.iter().any(|session| &session.plan.id == id));
     records
@@ -459,7 +462,7 @@ fn find(local: &Local, key: &SessionKey) -> io::Result<Option<String>> {
 
 /// Whether Tower still runs the session `key` names.
 pub(crate) fn runs(key: &SessionKey) -> bool {
-    has_records() && local().is_ok_and(|local| matches!(find(&local, key), Ok(Some(_))))
+    has_records() && local(None).is_ok_and(|local| matches!(find(&local, key), Ok(Some(_))))
 }
 
 /// Asks the launcher `key` names to end its agent. `None` means Tower runs
@@ -468,7 +471,7 @@ pub(crate) fn stop(key: &SessionKey) -> Option<io::Result<()>> {
     if !has_records() {
         return None;
     }
-    let local = match local() {
+    let local = match local(None) {
         Ok(local) => local,
         Err(error) => return Some(Err(error)),
     };
@@ -481,38 +484,39 @@ pub(crate) fn stop(key: &SessionKey) -> Option<io::Result<()>> {
 
 /// Stores `flags` on the session `key` names: the pin as a tag, and a
 /// cleared follow-up as an acknowledged attention. Tower alone raises
-/// attention. `None` means Tower runs no such session.
-pub(crate) fn set_flags(key: &SessionKey, flags: SessionFlags) -> Option<bool> {
+/// attention. Returns false when Tower runs no such session.
+pub(crate) fn set_flags(key: &SessionKey, flags: SessionFlags) -> io::Result<bool> {
     if !has_records() {
-        return None;
+        return Ok(false);
     }
-    let local = local().ok()?;
-    let id = find(&local, key).ok()??;
+    let local = local(None)?;
+    let Some(id) = find(&local, key)? else {
+        return Ok(false);
+    };
     let (mut add, mut remove) = (Vec::new(), Vec::new());
     if flags.pinned { &mut add } else { &mut remove }.push(PINNED.to_string());
-    Some(
-        local
-            .patch_tags(&id, &add, &remove, !flags.follow_up)
-            .inspect_err(|error| tracing::warn!("could not store session flags: {error}"))
-            .is_ok(),
-    )
+    local.patch_tags(&id, &add, &remove, !flags.follow_up)?;
+    Ok(true)
 }
 
-/// Reports every change below Tower's session records through `changed`.
-pub(crate) fn watch(
-    changed: impl Fn() + Send + 'static,
-) -> notify::Result<notify::RecommendedWatcher> {
-    use notify::Watcher;
-    let dir = sessions_dir();
-    state::create_dir_all_private(&dir)
-        .map_err(|error| notify::Error::generic(&error.to_string()))?;
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok() {
+pub(crate) struct SessionWatch(tokio::task::JoinHandle<()>);
+
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Follow the embedded launcher's own change stream, including rescan events.
+pub(crate) fn watch(changed: impl Fn() + Send + 'static) -> io::Result<SessionWatch> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+    let mut watcher = local(None)?.watch()?;
+    Ok(SessionWatch(runtime.spawn(async move {
+        loop {
+            watcher.changed().await;
             changed();
         }
-    })?;
-    watcher.watch(&dir, notify::RecursiveMode::Recursive)?;
-    Ok(watcher)
+    })))
 }
 
 #[cfg(test)]
@@ -525,6 +529,25 @@ mod tests {
             let harness = harness(kind).unwrap_or_else(|| panic!("{kind:?} has no harness"));
             assert_eq!(agent(harness), kind);
         }
+    }
+
+    #[test]
+    fn a_bad_direct_codex_policy_only_refuses_codex_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let _roots = cm_core::roots::install_for_test(cm_core::roots::Roots::under(dir.path()));
+        let path = cm_core::config::config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for mode in ["native", "app-server"] {
+            std::fs::write(&path, format!("[codex]\nmode = '{mode}'\n")).unwrap();
+            assert_eq!(
+                launch_runtime(AgentKind::Codex).unwrap().1.as_deref(),
+                Some(mode)
+            );
+        }
+        std::fs::write(path, "[codex]\nmode = 'appserver'\n").unwrap();
+        assert!(launch_runtime(AgentKind::Codex).is_err());
+        assert!(launch_runtime(AgentKind::Claude).unwrap().1.is_none());
+        assert!(local(None).is_ok());
     }
 
     #[test]
@@ -621,6 +644,31 @@ mod tests {
         );
         assert!(idle.flags.is_some_and(|flags| flags.follow_up));
         assert!(since.is_empty());
+    }
+
+    #[test]
+    fn claude_compaction_phases_reach_the_dashboard_row() {
+        let mut since = HashMap::new();
+        for (state, phase, expected) in [
+            ("working", "compacting", SessionStatus::Compacting),
+            ("idle", "compacted", SessionStatus::Compacted),
+            ("working", "compacted", SessionStatus::Active),
+            (
+                "waiting_approval",
+                "compacting",
+                SessionStatus::WaitingForApproval,
+            ),
+        ] {
+            let mut claude = record(state, 5_000);
+            claude.harness = Harness::ClaudeCode.id().into();
+            claude.status_detail =
+                Some(serde_json::from_value(serde_json::json!({"phase": phase})).unwrap());
+            assert_eq!(
+                row(claude, "", &mut since).status,
+                expected,
+                "{state} {phase}"
+            );
+        }
     }
 
     #[test]

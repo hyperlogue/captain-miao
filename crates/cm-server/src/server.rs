@@ -850,15 +850,21 @@ async fn handle_conn(
                         write_frame(&mut wr, &ServerFrame::Snapshot { sessions }).await?;
                         subscribed = true;
                     }
-                    ClientFrame::ListResumable { req_id, limit, cached_only, per_agent } => {
+                    ClientFrame::ListResumable { req_id, limit, cached_only, per_agent, tower_codex } => {
                         let backend = backend.clone();
                         let tx = replies_tx.clone();
                         // Inventory can wait on an agent's daemon or history
                         // store. Keep host control and pushed updates flowing.
                         tokio::spawn(async move {
-                            let (candidates, errors) = tokio::task::spawn_blocking(move || backend.list_resumable_snapshot(limit, cached_only, per_agent))
+                            let (candidates, errors) = tokio::task::spawn_blocking(move || {
+                                if tower_codex {
+                                    backend.canonical_resume(crate::tower_resume::snapshot(limit, cached_only, per_agent))
+                                } else {
+                                    backend.list_resumable_snapshot(limit, cached_only, per_agent)
+                                }
+                            })
                                 .await.unwrap_or_else(|error| (Vec::new(), vec![format!("Resume inventory worker failed: {error}")]));
-                            let _ = tx.send(ServerFrame::Resumable { req_id, candidates, errors, cached: cached_only });
+                            let _ = tx.send(ServerFrame::Resumable { req_id, candidates, errors, cached: cached_only, tower_codex });
                         });
                     }
                     ClientFrame::KillSession { req_id, key, cleanup } => {
@@ -1335,6 +1341,7 @@ mod tests {
                 limit: 1,
                 cached_only: false,
                 per_agent: false,
+                tower_codex: false,
             },
         )
         .await

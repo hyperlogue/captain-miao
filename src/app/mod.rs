@@ -513,6 +513,7 @@ pub(super) struct KillWindow {
     pub(super) id: WindowId,
     pub(super) pid: Option<u32>,
     pub(super) binding_token: Option<String>,
+    pub(super) attach_id: Option<String>,
 }
 
 /// Persisted dashboard preferences and local pin ordering.
@@ -1113,6 +1114,9 @@ pub(super) struct App {
     /// Each entry's row is already presumed dead, so the queue is a list of
     /// signals still owed, not of rows still shown.
     pub(super) pending_session_close: Vec<PendingClose>,
+    /// A new legacy pool reservation whose window closed before the host
+    /// published its launcher key. Only its original daemon may confirm it.
+    unconfirmed_window_closes: Vec<UnconfirmedWindowClose>,
     /// Cached window→tab map for resolving local sessions' (display-only)
     /// `tab_id`. The launcher no longer snapshots the terminal for this (window
     /// control is presentation-layer; it may be headless/remote), so the
@@ -1192,9 +1196,6 @@ pub(super) struct App {
     /// [`App::write_window_bindings_file`] so switching back to that terminal
     /// still finds each session's window. Seeded once at startup; static after.
     pub(super) foreign_bindings: Vec<state::WindowBinding>,
-    /// Monotonic counter behind [`App::mint_launch_id`]; pid-namespaced into the
-    /// token so it's unique across dashboards.
-    pub(super) next_launch_id: u64,
     /// Per-host emoji for the icon column, from the hosts config. A host with
     /// none configured falls back to a deterministic emoji derived from its
     /// label, so the column always reads as icons rather than truncated names.
@@ -1519,9 +1520,18 @@ const CLOSE_ON_WINDOW_CLOSE_DELAY: Duration = Duration::from_secs(1);
 pub(super) struct PendingClose {
     pub(super) host: HostId,
     pub(super) key: state::SessionKey,
+    token: String,
     /// When the kill may go out. Compared against a caller-supplied `now`, so
     /// the wait is testable without one.
     pub(super) due: Instant,
+}
+
+struct UnconfirmedWindowClose {
+    host: HostId,
+    token: String,
+    launch: launch::UnconfirmedLaunch,
+    published: Option<crate::backend::PublishedOpen>,
+    due: Instant,
 }
 
 /// Where a batch of detach reports came from, which decides whether ending the
@@ -1835,6 +1845,7 @@ impl App {
             reap_window_queue: Vec::new(),
             on_window_close: cfg.remote.on_window_close,
             pending_session_close: Vec::new(),
+            unconfirmed_window_closes: Vec::new(),
             window_tab_cache: HashMap::new(),
             work_tabs: HashMap::new(),
             session_indexes: HashMap::new(),
@@ -1851,7 +1862,6 @@ impl App {
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty()),
             foreign_bindings: Vec::new(),
-            next_launch_id: 0,
             host_icons: HashMap::new(),
             host_shell_commands: HashMap::new(),
             operations: Default::default(),
@@ -2086,51 +2096,37 @@ impl App {
                 pinned: flags.pinned,
                 follow_up: flags.follow_up,
             };
-            if let Backend::Remote(remote) = backend {
-                let remote = remote.clone();
-                if !self.operations.has_capacity()
-                    && !self
-                        .operations
-                        .contains(&format!("flags:{}:{}", key.0.0, key.1))
-                {
-                    self.notify(
-                        notifications::Level::Error,
-                        "Session flags were not saved: too many operations are running".into(),
-                    );
+            let session = SessionKey::from_launcher_pid(key.1);
+            let operation = format!("flags:{}:{}", key.0.0, key.1);
+            let remote = match backend {
+                Backend::Local(host) => {
+                    self.persist(operation, host.write_session_flags(session, wanted));
                     continue;
                 }
-                self.pending_flags.insert(key.clone(), wanted);
-                let session = SessionKey::from_launcher_pid(key.1);
-                self.start_operation(
-                    format!("flags:{}:{}", key.0.0, key.1),
-                    format!("Saving session flags…\n{}", key.0.0), None,
-                    async move {
-                        let reply = remote.request_within(Duration::from_secs(30), |req_id|
-                            crate::protocol::ClientFrame::SetSessionFlags { req_id, key: session, flags: wanted }).await;
-                        Ok(matches!(reply, Some(crate::protocol::ServerFrame::FlagsSet { ok: true, .. })))
-                    },
-                    move |app, ok| {
-                        let latest = app.pending_flags.remove(&key);
-                        if !ok {
-                            app.notify(notifications::Level::Error, format!("Could not confirm saved session flags on {}; check the host before retrying", key.0.0));
-                        }
-                        if latest.is_some_and(|latest| latest != wanted) {
-                            app.persist_flags([key]);
-                        }
-                    },
+                Backend::Remote(remote) => remote.clone(),
+            };
+            if !self.operations.has_capacity() && !self.operations.contains(&operation) {
+                self.notify(
+                    notifications::Level::Error,
+                    "Session flags were not saved: too many operations are running".into(),
                 );
-            } else if self.persistence.is_some() {
-                let session = SessionKey::from_launcher_pid(key.1);
-                self.persist(format!("flags:{}:{}", key.0.0, key.1), move || {
-                    anyhow::ensure!(
-                        cm_core::backend::LocalBackend::new().set_session_flags(&session, wanted),
-                        "Session flags could not be saved"
-                    );
-                    Ok(())
-                });
-            } else if !backend.set_session_flags(&SessionKey::from_launcher_pid(key.1), wanted) {
-                tracing::warn!("could not persist session flags for {}", key.1);
+                continue;
             }
+            self.pending_flags.insert(key.clone(), wanted);
+            self.start_operation(
+                operation,
+                format!("Saving session flags…\n{}", key.0.0), None,
+                async move { Ok(remote.set_session_flags(session, wanted).await) },
+                move |app, ok| {
+                    let latest = app.pending_flags.remove(&key);
+                    if !ok {
+                        app.notify(notifications::Level::Error, format!("Could not confirm saved session flags on {}; check the host before retrying", key.0.0));
+                    }
+                    if latest.is_some_and(|latest| latest != wanted) {
+                        app.persist_flags([key]);
+                    }
+                },
+            );
         }
     }
 
@@ -2936,6 +2932,7 @@ impl App {
             0,
             HostRow {
                 is_local: true,
+                tower: matches!(self.backends.first(), Some(Backend::Remote(remote)) if remote.tower_enabled()),
                 label: picker::TextInput::with_text("localhost"),
                 shell_command: picker::TextInput::with_text(
                     self.extra_prefs
@@ -2977,7 +2974,12 @@ impl App {
             .rows
             .iter()
             .map(|row| {
-                self.backend_for(&row.host()).and_then(|backend| {
+                let backend = if row.is_local {
+                    self.backends.first()
+                } else {
+                    self.backend_for(&row.host())
+                };
+                backend.and_then(|backend| {
                     backend.poll_codex_config();
                     backend.codex_config()
                 })
@@ -3715,14 +3717,68 @@ impl App {
     /// its binding token (a remote `pool_session` or a local `launch_id`, §6),
     /// so the dashboard can resolve and prune it. Used by both the remote attach
     /// path and the local spawn path.
-    pub(super) fn record_window_binding(&mut self, host: HostId, token: String, window: WindowId) {
-        self.window_bindings.record(host, token, window);
+    pub(super) fn record_window_binding(
+        &mut self,
+        host: HostId,
+        token: String,
+        window: WindowId,
+        attach_id: &str,
+    ) -> bool {
+        let report = match self
+            .window_bindings
+            .finish_attempt(attach_id, &host, &token)
+        {
+            bindings::SpawnCompletion::Bind(report) => report,
+            // A late terminal reply can carry an ID already reused by the new
+            // view, even before that newer spawn returns. The old wrapper
+            // handles its own exit; this reply cannot safely drive a pane.
+            bindings::SpawnCompletion::Superseded => return false,
+        };
+        self.cancel_window_close(&host, &token);
+        // A terminal can reuse a window ID before the event loop drains a
+        // previous wrapper's reap. The new occupant owns the ID now.
+        self.reap_window_queue.retain(|old| old != &window);
+        self.window_bindings
+            .record(host, token, window, Some(attach_id.to_string()));
         // Bindings feed `is_detached_row`, which is a *sort key*: binding a
         // window lifts the row out of the detached tier. This is the
         // `Enter`-on-a-detached-row path, so the row that just climbed the list
         // is the very one the user is acting on — and a background auto-reattach
         // must not drag the cursor off whatever they were looking at either.
         self.mark_dirty(Cursor::FollowSession);
+        if let Some(report) = report {
+            self.apply_detach_reports(vec![report], ReportOrigin::Live);
+            return false;
+        }
+        true
+    }
+
+    /// Withdraw the optimistic removal if the user detached or opened a new
+    /// view while the previous window's close was waiting to be sent.
+    fn cancel_window_close(&mut self, host: &HostId, token: &str) {
+        self.unconfirmed_window_closes
+            .retain(|p| &p.host != host || p.token != token);
+        if let Some(i) = self
+            .pending_session_close
+            .iter()
+            .position(|p| &p.host == host && p.token == token)
+        {
+            let close = self.pending_session_close.swap_remove(i);
+            if let Some(backend) = self.backend_for(host) {
+                backend.unpresume_killed(&close.key);
+            }
+        }
+    }
+
+    pub(super) fn begin_reattach(&mut self, host: &HostId, token: &str) -> std::sync::Arc<str> {
+        self.cancel_window_close(host, token);
+        self.window_bindings.supersede_openings(host, token);
+        self.window_bindings.supersede(&bindings::BindingKey {
+            host: host.clone(),
+            token: token.to_owned(),
+        });
+        self.mark_dirty(Cursor::FollowSession);
+        self.window_bindings.begin_attempt()
     }
 
     /// Retire the binding for `(host, token)` — the explicit `D` detach, where
@@ -3739,6 +3795,8 @@ impl App {
     /// the reload is the same trade the kill makes: a guess the host is about to
     /// confirm, made where the user can see the answer.
     pub(super) fn retire_window_binding(&mut self, host: &HostId, token: &str) {
+        self.cancel_window_close(host, token);
+        self.window_bindings.supersede_openings(host, token);
         self.window_bindings.remove(host, token);
         if let Some(key) = self.pooled_session_key(host, token)
             && let Some(backend) = self.backend_for(host)
@@ -3748,14 +3806,16 @@ impl App {
         self.mark_dirty(Cursor::FollowSession);
     }
 
-    /// Mint a fresh, opaque `launch_id` for a local launcher the dashboard is
-    /// about to spawn (§6). Pid-namespaced so two dashboards
-    /// (or a restarted one) never collide, and monotonic within a run. Threaded
-    /// onto the launcher as `--launch-id` and echoed back on its state file, so
-    /// the appearing row resolves to the window the dashboard opened.
-    pub(super) fn mint_launch_id(&mut self) -> String {
-        self.next_launch_id += 1;
-        format!("L{}-{}", std::process::id(), self.next_launch_id)
+    /// Pooled rows served by this machine's daemon can appear on the direct
+    /// local backend too. Their sessions survive window closure, so they need
+    /// the same snapshot backstop when the reporter goes missing.
+    pub(super) fn has_pooled_windows(&self) -> bool {
+        self.window_bindings.has_remote()
+            || self.sessions.iter().any(|s| {
+                s.pool_session
+                    .as_ref()
+                    .is_some_and(|token| self.window_bindings.window_for(&s.host, token).is_some())
+            })
     }
 
     /// Drop bindings whose window is no longer among `live` (a Terminal
@@ -3822,15 +3882,22 @@ impl App {
     ) -> bool {
         let mut changed = false;
         for report in reports {
-            match self.launches.defer_report(&report) {
-                launch::Report::Deferred => continue,
-                launch::Report::Closed => changed = true,
-                launch::Report::Other => {}
-            }
-            let host = HostId(report.host.clone());
-            let Some(retired) = self.window_bindings.prune_token(&host, &report.token) else {
+            // An old wrapper only names the pooled session. Its window can
+            // already have been replaced, so let the terminal snapshot prune it.
+            let Some(attach_id) = report.attach_id.as_deref() else {
                 continue;
             };
+            if origin == ReportOrigin::Live && self.window_bindings.defer_opening_report(&report) {
+                continue;
+            }
+            let host = HostId(report.host.clone());
+            let Some(retired) = self
+                .window_bindings
+                .prune_token(&host, &report.token, attach_id)
+            else {
+                continue;
+            };
+            let unconfirmed = self.launches.close_attempt(&host, &report.token, attach_id);
             changed = true;
             // A window the *user* closed, seen while we were running
             // (§`ReportOrigin`): a request to end the session, unless they asked
@@ -3838,7 +3905,7 @@ impl App {
             // gone, which is the one thing the host cannot know yet.
             if origin == ReportOrigin::Live
                 && closed_by_the_user(report.status)
-                && let Some(key) = self.pooled_session_key(&host, &report.token)
+                && let Some(key) = self.closed_session_key(&host, &report.token, unconfirmed)
             {
                 match self.on_window_close {
                     config::OnWindowClose::Close => {
@@ -3857,6 +3924,7 @@ impl App {
                         self.pending_session_close.push(PendingClose {
                             host: host.clone(),
                             key,
+                            token: report.token.clone(),
                             due: Instant::now() + CLOSE_ON_WINDOW_CLOSE_DELAY,
                         });
                     }
@@ -3909,6 +3977,36 @@ impl App {
         changed
     }
 
+    fn closed_session_key(
+        &mut self,
+        host: &HostId,
+        token: &str,
+        unconfirmed: Option<launch::UnconfirmedLaunch>,
+    ) -> Option<SessionKey> {
+        let Some(launch) = unconfirmed else {
+            return self.pooled_session_key(host, token);
+        };
+        let now = Instant::now();
+        let remote = launch.connected_owner(self.backend_for(host), now)?;
+        let published = remote.confirmed_open(token);
+        if self.on_window_close == config::OnWindowClose::Detach {
+            return published.map(|p| p.key);
+        }
+        if published.is_some() || !remote.tower_enabled() {
+            // The issuing miao-server never reuses a reservation name in one
+            // daemon lifetime. Tower can resume a different worker under the
+            // same ID, so an unseen Tower row cannot satisfy a delayed close.
+            self.unconfirmed_window_closes.push(UnconfirmedWindowClose {
+                host: host.clone(),
+                token: token.to_owned(),
+                launch,
+                published,
+                due: now + CLOSE_ON_WINDOW_CLOSE_DELAY,
+            });
+        }
+        None
+    }
+
     /// Take the queued closes whose [`CLOSE_ON_WINDOW_CLOSE_DELAY`] has elapsed
     /// by `now`, leaving the rest queued. `now` is passed rather than read so
     /// the wait is testable without one.
@@ -3917,6 +4015,23 @@ impl App {
         now: Instant,
     ) -> Vec<(HostId, state::SessionKey)> {
         let mut due = Vec::new();
+        self.unconfirmed_window_closes.retain(|p| {
+            let backend = self.backends.iter().find(|b| b.host_id() == p.host);
+            let Some(remote) = p.launch.connected_owner(backend, now) else {
+                return false;
+            };
+            let published = remote.confirmed_open(&p.token);
+            if p.published.is_some() && published != p.published {
+                return false;
+            }
+            if now >= p.due
+                && let Some(worker) = published
+            {
+                due.push((p.host.clone(), worker.key));
+                return false;
+            }
+            true
+        });
         self.pending_session_close.retain(|p| {
             if p.due <= now {
                 due.push((p.host.clone(), p.key.clone()));
@@ -3932,7 +4047,16 @@ impl App {
     /// doesn't sleep past it (the same clamp `settle_reload_at` gets). Without
     /// it an idle dashboard would fire the kill up to one `event_poll_ms` late.
     pub(super) fn next_session_close_due(&self) -> Option<Instant> {
-        self.pending_session_close.iter().map(|p| p.due).min()
+        let now = Instant::now();
+        self.pending_session_close
+            .iter()
+            .map(|p| p.due)
+            .chain(
+                self.unconfirmed_window_closes
+                    .iter()
+                    .map(|p| if p.due > now { p.due } else { p.launch.expires }),
+            )
+            .min()
     }
 
     // =============================================================================
@@ -4159,7 +4283,8 @@ impl App {
                 continue;
             }
             if alive {
-                self.window_bindings.record(host, b.token, b.window_id);
+                self.window_bindings
+                    .record(host, b.token, b.window_id, b.attach_id);
             } else if self.capabilities.floating_sessions {
                 self.reap_window_queue.push(b.window_id);
             }
@@ -4168,7 +4293,7 @@ impl App {
 
     /// Rewrite `window-bindings.json` from the live rows + the in-memory bindings
     /// (§6): for each session that resolves to a window, emit
-    /// `{ window_id, host, launcher_pid, token, terminal }`. The dashboard is the
+    /// `{ window_id, host, launcher_pid, token, attach_id, terminal }`. The dashboard is the
     /// sole writer; the external `focus --window-id` bell keybind and the next
     /// startup seed read it back. Called each reload.
     ///
@@ -4197,6 +4322,10 @@ impl App {
                     window_id,
                     host: s.host.0.clone(),
                     launcher_pid: s.launcher_pid,
+                    attach_id: self
+                        .window_bindings
+                        .attach_id_for(&s.host, &token)
+                        .map(str::to_owned),
                     token,
                     terminal: self.terminal_identity.clone(),
                 })

@@ -1,6 +1,6 @@
 //! Local filesystem scans are owned by one worker; the UI reads the last
 //! completed snapshot. No UI lock is held while a transcript or state file is
-//! read. Completion wakes the same backend change signal as filesystem events.
+//! read. Filesystem invalidations survive a coalesced scan-completion wake.
 use super::*;
 
 pub(super) struct LocalSnapshot {
@@ -8,25 +8,24 @@ pub(super) struct LocalSnapshot {
     pending: Option<oneshot::Receiver<(Vec<LauncherState>, SessionIndex)>>,
     rows: Vec<LauncherState>,
     index: SessionIndex,
-    again: bool,
 }
 
 impl LocalHost {
     pub(super) fn enable_background_reads(&mut self) {
-        let changed = self.changed.clone();
-        let reader = LocalBackend::new().with_change_notifier(move || {
-            changed.store(true, Ordering::Relaxed);
-        });
+        let changes = self.changes.clone();
+        let reader = LocalBackend::new().with_change_notifier(move || changes.invalidate());
         self.snapshot = Some(LocalSnapshot {
             reader: Arc::new(Mutex::new(reader)),
             pending: None,
             rows: Self::read_sessions(&self.inner),
             index: self.inner.session_index(),
-            again: false,
         });
     }
 
     pub(super) fn refresh_background_reads(&mut self) {
+        if self.tower_watcher.is_none() && self.changes.scan_dirty.load(Ordering::Acquire) {
+            self.watch_tower_if_present();
+        }
         let Some(snapshot) = &mut self.snapshot else {
             return;
         };
@@ -36,19 +35,19 @@ impl LocalHost {
                     snapshot.rows = rows;
                     snapshot.index = index;
                     snapshot.pending = None;
-                    if !std::mem::take(&mut snapshot.again) {
+                    if !self.changes.scan_dirty.load(Ordering::Acquire) {
                         return;
                     }
                 }
-                Err(oneshot::error::TryRecvError::Empty) => {
-                    snapshot.again = true;
-                    return;
-                }
+                Err(oneshot::error::TryRecvError::Empty) => return,
                 Err(oneshot::error::TryRecvError::Closed) => snapshot.pending = None,
             }
         }
         let reader = snapshot.reader.clone();
-        let changed = self.changed.clone();
+        // All changes observed before this point are covered by the new scan.
+        // A later invalidation remains set until we start its successor.
+        self.changes.scan_dirty.swap(false, Ordering::AcqRel);
+        let changed = self.changes.wake.clone();
         let (tx, rx) = oneshot::channel();
         snapshot.pending = Some(rx);
         tokio::task::spawn_blocking(move || {
@@ -56,7 +55,7 @@ impl LocalHost {
             let rows = Self::read_sessions(&reader);
             let index = reader.session_index();
             let _ = tx.send((rows, index));
-            changed.store(true, Ordering::Relaxed);
+            changed.store(true, Ordering::Release);
         });
     }
 }
@@ -143,11 +142,30 @@ mod tests {
                 .await
                 .expect("awaiting background session scan")
                 .unwrap();
-        snapshot.rows = rows;
-        snapshot.index = index;
+        // A file changes after the scan has finished but before the UI adopts
+        // it. Deliver the completed reply and file change in the same UI pass.
+        let (tx, rx) = oneshot::channel();
+        tx.send((rows, index)).unwrap();
+        snapshot.pending = Some(rx);
+        row.last_prompt = Some("next turn".into());
+        row.write().unwrap();
+        host.changes.invalidate();
+        host.refresh_background_reads();
         assert!(
             host.list_sessions()[0].needs_restart,
             "the refreshed background snapshot bypassed launcher selection"
         );
+        let follow_up = host
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .pending
+            .take()
+            .expect("a write after the scan requires a second scan");
+        let (rows, _) = tokio::time::timeout(Duration::from_secs(60), follow_up)
+            .await
+            .expect("awaiting scan of the newer row")
+            .unwrap();
+        assert_eq!(rows[0].last_prompt.as_deref(), Some("next turn"));
     }
 }

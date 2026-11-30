@@ -276,6 +276,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "unicode-width 0.2.3",
+ "uuid",
 ]
 
 [[package]]
@@ -311,6 +312,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "tower-agents",
+ "tower-pal",
  "tracing",
 ]
 
@@ -435,6 +438,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "shpool-protocol",
  "tempfile",
  "tokio",
  "tokio-tungstenite",

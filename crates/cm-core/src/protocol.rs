@@ -74,6 +74,9 @@ pub enum ClientFrame {
         /// the final visible limit. Older clients retain the merged limit.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         per_agent: bool,
+        /// Use the app-server configured for the host's Tower daemon.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tower_codex: bool,
     },
     /// Tear the session down. The server re-resolves `key` → the *current* agent
     /// pid from the live state file before signalling, so a stale mirror can
@@ -201,6 +204,9 @@ pub enum ServerFrame {
         /// response already performed the refresh and must not be fetched twice.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cached: bool,
+        /// Confirms that Codex candidates came from Tower's app-server.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tower_codex: bool,
     },
     /// Reply to `KillSession`.
     Killed {
@@ -352,6 +358,7 @@ mod tests {
             ClientFrame::ListResumable {
                 cached_only: false,
                 per_agent: false,
+                tower_codex: false,
                 ..
             }
         ));
@@ -368,12 +375,14 @@ mod tests {
             limit: 50,
             cached_only: true,
             per_agent: true,
+            tower_codex: true,
         };
         assert!(matches!(
             serde_json::from_str::<ClientFrame>(&serde_json::to_string(&request).unwrap()).unwrap(),
             ClientFrame::ListResumable {
                 cached_only: true,
                 per_agent: true,
+                tower_codex: true,
                 ..
             }
         ));
@@ -419,6 +428,7 @@ mod tests {
                 limit: 50,
                 cached_only: false,
                 per_agent: false,
+                tower_codex: false,
             },
             ClientFrame::KillSession {
                 req_id: 8,

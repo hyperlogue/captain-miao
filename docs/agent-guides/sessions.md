@@ -134,8 +134,11 @@ owns the local side and the record-to-row mapping both sides use;
   build is not re-sent for five minutes. Every CLI call passes `--no-start`
   and socket connections never start a daemon, so only `ready` starts Tower;
   a lost event stream makes it look again.
-- `miao-server` still serves resume candidates, directory queries, vitals,
-  Codex config and VCS. Its rows are merged with Tower's and marked.
+- Daemon-backed Codex opens explicitly request app-server, including resume
+  and fork. `miao-server` serves the picker. Both peers set `tower_codex` on
+  the inventory exchange, and the server queries the endpoint in the execution
+  host's Tower configuration. Direct-local Tower reads Miao's Codex settings.
+  The server also serves directory queries, vitals, Miao Codex config and VCS.
 - A remote Tower row is keyed by a hash of its Tower id with the high bit
   set, clear of any real launcher pid; its `pool_session` is the Tower id,
   which is the binding token and decides the attach argv. Only owned, live

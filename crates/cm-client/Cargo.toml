@@ -18,7 +18,7 @@ name = "miao-client"
 path = "src/main.rs"
 
 [dependencies]
-cm-core = { path = "../cm-core" }
+cm-core = { path = "../cm-core", features = ["pool-client"] }
 anyhow = "1"
 # `color` off, `suggestions` on — see the root Cargo.toml for the reasoning.
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }

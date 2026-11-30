@@ -88,6 +88,7 @@ impl TestDashboard {
                     crate::state::HostId::local(),
                     token.clone(),
                     wid.clone(),
+                    Some("attempt".into()),
                 );
             }
         }
@@ -573,6 +574,7 @@ async fn pending_enter_waits_for_confirmation_and_respects_later_input() {
                         finished.host,
                         finished.token.unwrap(),
                         finished.result.unwrap().window.unwrap(),
+                        "attempt",
                     );
                 }
                 tokio::task::yield_now().await;
@@ -684,8 +686,12 @@ async fn pending_and_confirmed_rows_use_identical_session_styling() {
                 confirmed.agent = AgentKind::Codex;
                 confirmed.host = host.clone();
                 confirmed.name = Some("new-session".into());
-                d.app
-                    .record_window_binding(host.clone(), "launch-42".into(), WindowId::from(4200));
+                d.app.record_window_binding(
+                    host.clone(),
+                    "launch-42".into(),
+                    WindowId::from(4200),
+                    "attempt",
+                );
                 d.set_sessions(vec![confirmed]);
                 // Neither row is selected: compare session presentation
                 // independently of the cursor highlight.
@@ -786,6 +792,7 @@ async fn enter_on_an_early_session_waits_for_its_window_without_attaching_twice(
         finished.host,
         finished.token.unwrap(),
         finished.result.unwrap().window.unwrap(),
+        "attempt",
     );
     assert!(d.app.reconcile_launches(Instant::now()));
     assert_eq!(d.app.visible_sessions().len(), 1);
@@ -3250,8 +3257,12 @@ fn selected_window_id_resolves_bound_remote_window() {
     assert_eq!(d.app.selected_window_id(), None);
     // After attaching (binding recorded), it resolves the attach window so
     // preview / move-to-tab / focus act on the right window.
-    d.app
-        .record_window_binding(HostId("box".into()), "cm-1".into(), WindowId::from(777u64));
+    d.app.record_window_binding(
+        HostId("box".into()),
+        "cm-1".into(),
+        WindowId::from(777u64),
+        "attempt",
+    );
     assert_eq!(d.app.selected_window_id(), Some(WindowId::from(777u64)));
 }
 
@@ -3280,8 +3291,12 @@ fn window_lookups_route_a_bound_remote_attach_window() {
 
     // Attached: the bound window flows through every resolver.
     let attach = WindowId::from(777u64);
-    d.app
-        .record_window_binding(HostId("box".into()), "cm-1".into(), attach.clone());
+    d.app.record_window_binding(
+        HostId("box".into()),
+        "cm-1".into(),
+        attach.clone(),
+        "attempt",
+    );
     match d.app.focus_visible_by_index(0) {
         Some(Action::FocusWindow(w)) => assert_eq!(w, attach),
         other => panic!("expected FocusWindow({attach:?}), got {other:?}"),
@@ -3320,8 +3335,12 @@ fn dashboard_spawned_session_resolves_only_via_binding() {
     assert_eq!(d.app.selected_window_id(), None);
 
     // Recording the binding (as the spawn path does) makes it resolve.
-    d.app
-        .record_window_binding(HostId::local(), "L-7".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        HostId::local(),
+        "L-7".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
     assert_eq!(d.app.selected_window_id(), Some(WindowId::from(900u64)));
 }
 
@@ -3410,6 +3429,11 @@ fn a_pooled_row_on_an_unpooled_host_still_attaches_and_detaches() {
         HostId::local(),
         "cm-claude-9-1".into(),
         WindowId::from(900u64),
+        "attempt",
+    );
+    assert!(
+        d.app.has_pooled_windows(),
+        "a missing wrapper report needs a snapshot backstop"
     );
     match d.press(KeyCode::Char('D')) {
         Some(Action::DetachRemote {
@@ -3523,8 +3547,12 @@ fn foreign_terminal_row_is_window_inert() {
     spawned.launch_id = Some("L-1".into());
     spawned.window_id = None;
     spawned.terminal = Some("zellij:other".into());
-    d.app
-        .record_window_binding(HostId::local(), "L-1".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        HostId::local(),
+        "L-1".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
 
     // Token-less (hand-launched) foreign row: its self-reported window_id is a
     // foreign id and must not be driven.
@@ -3552,8 +3580,12 @@ fn foreign_terminal_row_is_window_inert() {
     assert_eq!(d.app.window_id_for_session(&spawned), None);
     assert_eq!(d.app.window_id_for_session(&hand), None);
 
-    d.app
-        .record_window_binding(HostId::local(), "L-3".into(), WindowId::from(300u64));
+    d.app.record_window_binding(
+        HostId::local(),
+        "L-3".into(),
+        WindowId::from(300u64),
+        "attempt",
+    );
     assert!(d.app.foreign_terminal(&mine).is_none());
     assert_eq!(
         d.app.window_id_for_session(&mine),
@@ -3581,6 +3613,7 @@ fn seed_preserves_foreign_binding_through_rewrite() {
 
     let entries = vec![
         WindowBinding {
+            attach_id: None,
             window_id: WindowId::from(100u64),
             host: HostId::local().0,
             launcher_pid: live_pid,
@@ -3588,6 +3621,7 @@ fn seed_preserves_foreign_binding_through_rewrite() {
             terminal: Some("kitty:me".into()),
         },
         WindowBinding {
+            attach_id: None,
             window_id: WindowId::from(200u64),
             host: HostId::local().0,
             launcher_pid: live_pid,
@@ -3628,6 +3662,7 @@ fn prune_leaves_foreign_binding_intact() {
     let entries = vec![
         // A same-terminal remote attach binding (prune-eligible).
         WindowBinding {
+            attach_id: None,
             window_id: WindowId::from(700u64),
             host: "box".into(),
             launcher_pid: 2_000_000_000,
@@ -3636,6 +3671,7 @@ fn prune_leaves_foreign_binding_intact() {
         },
         // A foreign local binding carried for persistence.
         WindowBinding {
+            attach_id: None,
             window_id: WindowId::from(200u64),
             host: HostId::local().0,
             launcher_pid: std::process::id(),
@@ -3677,8 +3713,12 @@ fn reap_skips_foreign_terminal_row() {
     s.launch_id = Some("L-1".into());
     s.window_id = None;
     s.terminal = Some("zellij:other".into());
-    d.app
-        .record_window_binding(HostId::local(), "L-1".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        HostId::local(),
+        "L-1".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
     // `s` is absent from the (empty) live session set, so it counts as departed.
     assert!(d.app.sessions.is_empty());
     assert!(
@@ -3750,12 +3790,17 @@ fn window_bindings_file_round_trips_through_seed() {
     let mut d1 = TestDashboard::new(120, 10);
     let _ = std::fs::create_dir_all(crate::state::state_dir());
     d1.app.sessions = vec![s.clone(), sr.clone()];
-    d1.app
-        .record_window_binding(HostId::local(), "L-rt".into(), WindowId::from(424u64));
+    d1.app.record_window_binding(
+        HostId::local(),
+        "L-rt".into(),
+        WindowId::from(424u64),
+        "attempt",
+    );
     d1.app.record_window_binding(
         HostId("box".into()),
         "cm-claude-999-2".into(),
         WindowId::from(777u64),
+        "attempt",
     );
     d1.app.write_window_bindings_file();
 
@@ -3770,6 +3815,12 @@ fn window_bindings_file_round_trips_through_seed() {
     assert_eq!(
         d2.app.window_id_for_session(&s),
         Some(WindowId::from(424u64))
+    );
+    assert_eq!(
+        d2.app
+            .window_bindings
+            .attach_id_for(&sr.host, "cm-claude-999-2"),
+        Some("attempt")
     );
     // The remote binding survives the seed despite its pid being dead locally.
     assert_eq!(
@@ -4264,8 +4315,12 @@ fn pruning_a_binding_resorts_the_list() {
     here.updated_at -= 60; // older, so recency alone would sort it second
     d.set_sessions(vec![away, here]);
     // Attached: the row is an ordinary idle row, and the newer one leads.
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
     let order = |d: &TestDashboard| -> Vec<u32> {
         d.app
             .visible_sessions()
@@ -4343,8 +4398,12 @@ fn detaching_before_the_close_is_what_keeps_d_from_killing() {
     away.window_id = None;
     d.set_sessions(vec![away]);
     d.app.on_window_close = crate::config::OnWindowClose::Close;
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
 
     // `D`: retire, *then* close the window (`Action::DetachRemote`).
     d.app.retire_window_binding(&host, "cm-away");
@@ -4352,6 +4411,7 @@ fn detaching_before_the_close_is_what_keeps_d_from_killing() {
     assert!(
         !d.app.apply_detach_reports(
             vec![DetachReport {
+                attach_id: Some("attempt".into()),
                 host: "box".into(),
                 token: "cm-away".into(),
                 status: Some(129),
@@ -4365,6 +4425,311 @@ fn detaching_before_the_close_is_what_keeps_d_from_killing() {
         d.app.pending_session_close.is_empty(),
         "`D` must leave the session running — that is the whole point of it"
     );
+}
+
+/// The session and the terminal can both reuse their identifiers. Only the
+/// wrapper that opened the current view can retire it or end its session.
+#[test]
+fn reattaching_rejects_stale_reports_and_revokes_a_deferred_close() {
+    use super::{CLOSE_ON_WINDOW_CLOSE_DELAY, ReportOrigin};
+    use crate::backend::{Backend, RemoteBackend};
+    use crate::state::{DetachReport, HostId};
+    use crate::terminal::WindowId;
+    use std::time::Instant;
+
+    let _guard = bindings_file_guard();
+    let mut d = TestDashboard::new(120, 12);
+    let host = HostId("box".into());
+    let token = "same-pool";
+    let window = WindowId::from(42);
+    let mut row = session(1, "/srv/work", SessionStatus::Idle);
+    row.host = host.clone();
+    row.pool_session = Some(token.into());
+    row.window_id = None;
+    d.set_sessions(vec![row.clone()]);
+    d.app
+        .backends
+        .push(Backend::Remote(RemoteBackend::unconnected_for_tests(
+            host.clone(),
+            vec![row.clone()],
+        )));
+    d.app.on_window_close = crate::config::OnWindowClose::Close;
+    let hup = |id: Option<&str>| DetachReport {
+        host: host.0.clone(),
+        token: token.into(),
+        attach_id: id.map(str::to_owned),
+        status: Some(129),
+        held_secs: Some(10),
+    };
+    let old = d.app.begin_reattach(&host, token);
+    d.app
+        .record_window_binding(host.clone(), token.into(), window.clone(), &old);
+    d.app.retire_window_binding(&host, token);
+
+    let replacement = d.app.begin_reattach(&host, token);
+    assert_ne!(old, replacement);
+    assert!(
+        !d.app
+            .apply_detach_reports(vec![hup(Some(&old))], ReportOrigin::Live)
+    );
+    d.app
+        .record_window_binding(host.clone(), token.into(), window.clone(), &replacement);
+    assert!(
+        !d.app
+            .apply_detach_reports(vec![hup(None), hup(Some(&old))], ReportOrigin::Live)
+    );
+    assert_eq!(
+        d.app.window_bindings.window_for(&host, token),
+        Some(&window)
+    );
+    assert!(d.app.pending_session_close.is_empty());
+    assert!(d.app.reap_window_queue.is_empty());
+
+    // A real close queues its kill, hides the row and schedules a pane reap.
+    assert!(
+        d.app
+            .apply_detach_reports(vec![hup(Some(&replacement))], ReportOrigin::Live)
+    );
+    assert_eq!(d.app.pending_session_close.len(), 1);
+    assert!(d.app.backend_for(&host).unwrap().list_sessions().is_empty());
+    assert_eq!(
+        d.app.reap_window_queue.as_slice(),
+        std::slice::from_ref(&window)
+    );
+
+    // The user starts reattaching inside the grace period. Even if the spawn
+    // reply has yet to arrive at the original deadline, no kill may go out.
+    let current = d.app.begin_reattach(&host, token);
+    let after = || Instant::now() + CLOSE_ON_WINDOW_CLOSE_DELAY;
+    assert!(d.app.take_due_session_closes(after()).is_empty());
+    assert_eq!(d.app.backend_for(&host).unwrap().list_sessions().len(), 1);
+    // Its own real close arrives BEFORE the terminal returns the reused window.
+    assert!(
+        !d.app
+            .apply_detach_reports(vec![hup(Some(&current))], ReportOrigin::Live)
+    );
+    d.app
+        .record_window_binding(host.clone(), token.into(), window.clone(), &current);
+    assert!(d.app.window_bindings.window_for(&host, token).is_none());
+    assert_eq!(d.app.reap_window_queue, [window]);
+    assert_eq!(
+        d.app.take_due_session_closes(after()),
+        [(host.clone(), row.key())]
+    );
+    assert!(
+        !d.app
+            .apply_detach_reports(vec![hup(Some(&current))], ReportOrigin::Live)
+    );
+    assert!(d.app.take_due_session_closes(after()).is_empty());
+}
+
+#[test]
+fn concurrent_attach_completions_respect_a_newer_reattach_or_detach() {
+    use crate::state::HostId;
+    use crate::terminal::WindowId;
+
+    for older_finishes_first in [false, true] {
+        let mut d = TestDashboard::new(120, 12);
+        let host = HostId("box".into());
+        let token = "pool";
+        let window = WindowId::from(42);
+        // An open or resume is still waiting on its terminal when the user
+        // explicitly reattaches to the row that the host already published.
+        let earlier = d.app.window_bindings.begin_attempt();
+        let later = d.app.begin_reattach(&host, token);
+        let bind = |d: &mut TestDashboard, id: &str| {
+            d.app
+                .record_window_binding(host.clone(), token.into(), window.clone(), id)
+        };
+        if older_finishes_first {
+            assert!(!bind(&mut d, &earlier));
+            assert!(d.app.reap_window_queue.is_empty());
+            assert!(bind(&mut d, &later));
+        } else {
+            assert!(bind(&mut d, &later));
+            assert!(!bind(&mut d, &earlier));
+        }
+        assert_eq!(
+            d.app.window_bindings.attach_id_for(&host, token),
+            Some(later.as_ref())
+        );
+        assert!(
+            d.app.reap_window_queue.is_empty(),
+            "the terminal reused the pane ID"
+        );
+        let pending_resume = d.app.window_bindings.begin_attempt();
+        let newer_resume = d.app.window_bindings.begin_attempt();
+        assert!(bind(&mut d, &newer_resume));
+        assert!(!bind(&mut d, &pending_resume));
+        assert_eq!(
+            d.app.window_bindings.attach_id_for(&host, token),
+            Some(newer_resume.as_ref())
+        );
+
+        let before_detach = d.app.window_bindings.begin_attempt();
+        d.app.retire_window_binding(&host, token);
+        assert!(!bind(&mut d, &before_detach));
+        assert!(d.app.window_bindings.window_for(&host, token).is_none());
+        assert!(d.app.pending_session_close.is_empty());
+    }
+}
+
+#[test]
+fn a_late_kill_reply_preserves_the_reopened_session_and_its_reused_pane() {
+    use crate::backend::KillOutcome;
+    use crate::state::HostId;
+    use crate::terminal::WindowId;
+    let mut d = TestDashboard::new(120, 12);
+    let host = HostId("box".into());
+    let window = WindowId::from(42);
+    d.app
+        .record_window_binding(host.clone(), "same".into(), window.clone(), "replacement");
+    super::run::apply_kill_result(
+        &mut d.app,
+        super::KillResult {
+            host: host.clone(),
+            key: crate::state::SessionKey::from_launcher_pid(42),
+            outcome: KillOutcome::Signalled,
+            origin: super::KillOrigin::Asked,
+            window: Some(super::KillWindow {
+                id: window,
+                pid: None,
+                binding_token: Some("same".into()),
+                attach_id: Some("previous".into()),
+            }),
+        },
+    );
+    assert_eq!(
+        d.app.window_bindings.attach_id_for(&host, "same"),
+        Some("replacement")
+    );
+}
+
+#[tokio::test]
+async fn a_new_legacy_window_can_close_before_its_first_host_row() {
+    use super::launch::{Request, WindowLaunch};
+    use crate::backend::{Backend, ConnState, LaunchPlan, test_support};
+    use crate::state::{DetachReport, HostId};
+    use crate::terminal::{SpawnResult, SpawnTarget, WindowId};
+    use std::time::{Duration, Instant};
+
+    for case in [
+        "published",
+        "late",
+        "rebound",
+        "disconnect",
+        "replaced-host",
+        "expired",
+    ] {
+        let mut d = TestDashboard::new(120, 12);
+        let host = HostId("box".into());
+        let token = "cm-claude-100-1";
+        let (remote, peer) = test_support::connected(host.clone());
+        d.app.backends.push(Backend::Remote(remote.clone()));
+        d.app.on_window_close = crate::config::OnWindowClose::Close;
+        let id = d.app.window_bindings.begin_attempt();
+        d.app.launches.start(
+            Request {
+                agent: crate::agent::AgentKind::Claude,
+                window: WindowLaunch {
+                    local_token: id.clone(),
+                    host: host.clone(),
+                    cwd: "/work".into(),
+                    home: "/home/test".into(),
+                    target: SpawnTarget::NewTab,
+                    title: "session".into(),
+                },
+                owner: Some(remote.clone()),
+            },
+            async move {
+                Ok(LaunchPlan::AttachRemote {
+                    session_name: token.into(),
+                    argv: vec!["attach".into()],
+                })
+            },
+        );
+        let window = WindowId::from(42);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while d.app.launches.working() {
+                let spawned = window.clone();
+                d.app.launches.poll(
+                    |_| true,
+                    move |_| {
+                        let spawned = spawned.clone();
+                        async move {
+                            Ok(SpawnResult {
+                                window: Some(spawned),
+                                tab: None,
+                            })
+                        }
+                    },
+                    Instant::now(),
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiting for the synthetic window spawn");
+        let _guard = bindings_file_guard();
+        d.app
+            .record_window_binding(host.clone(), token.into(), window, &id);
+        let mut row = session(123, "/work", SessionStatus::Starting);
+        row.host = host.clone();
+        row.pool_session = Some(token.into());
+        if case == "published" {
+            peer.snapshot(vec![row.clone()]);
+        }
+        d.app.apply_detach_reports(
+            vec![DetachReport {
+                host: host.0.clone(),
+                token: token.into(),
+                attach_id: Some(id.to_string()),
+                status: Some(129),
+                held_secs: Some(0),
+            }],
+            super::ReportOrigin::Live,
+        );
+        assert!(d.app.take_due_session_closes(Instant::now()).is_empty());
+        let after_grace = Instant::now() + super::CLOSE_ON_WINDOW_CLOSE_DELAY;
+        if case == "published" {
+            assert_eq!(
+                d.app.take_due_session_closes(after_grace),
+                [(host, row.key())]
+            );
+            continue;
+        }
+        assert_eq!(d.app.unconfirmed_window_closes.len(), 1);
+        assert!(d.app.take_due_session_closes(after_grace).is_empty());
+        let expires = d.app.unconfirmed_window_closes[0].launch.expires;
+        match case {
+            "rebound" => {
+                d.app.begin_reattach(&host, token);
+            }
+            "disconnect" => {
+                remote.simulate_link_for_tests(ConnState::Disconnected, false);
+            }
+            "replaced-host" => {
+                d.app.backends.pop();
+                d.app
+                    .backends
+                    .push(Backend::Remote(test_support::connected(host.clone()).0));
+            }
+            _ => {}
+        }
+        peer.snapshot(vec![row.clone()]);
+        let due = d.app.take_due_session_closes(if case == "expired" {
+            expires
+        } else {
+            after_grace
+        });
+        if case == "late" {
+            assert_eq!(due, [(host, row.key())]);
+        } else {
+            assert!(due.is_empty(), "{case} must abandon the earlier close");
+        }
+        assert!(d.app.unconfirmed_window_closes.is_empty());
+        assert!(d.app.take_due_session_closes(expires).is_empty());
+    }
 }
 
 /// …and the snapshot prune getting there first must **not** be mistaken for that
@@ -4394,8 +4759,12 @@ fn a_prune_that_beats_the_report_still_closes_the_session() {
     away.window_id = None;
     d.set_sessions(vec![away]);
     d.app.on_window_close = crate::config::OnWindowClose::Close;
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
 
     // The focus-armed snapshot prune runs first and sees no live windows.
     d.app.prune_detached_sessions(&HashSet::new());
@@ -4403,6 +4772,7 @@ fn a_prune_that_beats_the_report_still_closes_the_session() {
     // could never have known.
     assert!(d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-away".into(),
             status: Some(129),
@@ -4418,12 +4788,17 @@ fn a_prune_that_beats_the_report_still_closes_the_session() {
 
     // A dropped link retires the same way and must still keep its session: the
     // recovered binding changes who answers the report, never what it says.
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(901u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(901u64),
+        "attempt",
+    );
     d.app.pending_session_close.clear();
     d.app.prune_detached_sessions(&HashSet::new());
     d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-away".into(),
             status: Some(255),
@@ -4462,7 +4837,7 @@ fn a_reported_window_close_queues_only_its_own_session() {
     ]);
     for (token, wid) in [("cm-one", 901u64), ("cm-two", 902), ("cm-three", 903)] {
         d.app
-            .record_window_binding(host.clone(), token.into(), WindowId::from(wid));
+            .record_window_binding(host.clone(), token.into(), WindowId::from(wid), "attempt");
     }
 
     // Pinned rather than inherited: the default is `Close`, but a developer
@@ -4470,6 +4845,7 @@ fn a_reported_window_close_queues_only_its_own_session() {
     d.app.on_window_close = crate::config::OnWindowClose::Close;
 
     let report = |token: &str, status: i32| DetachReport {
+        attach_id: Some("attempt".into()),
         host: "box".into(),
         token: token.into(),
         status: Some(status),
@@ -4515,8 +4891,12 @@ fn a_reported_window_close_queues_only_its_own_session() {
     // `detach` opts out entirely: the same user-closed window queues nothing.
     d.app.pending_session_close.clear();
     d.app.on_window_close = crate::config::OnWindowClose::Detach;
-    d.app
-        .record_window_binding(host.clone(), "cm-two".into(), WindowId::from(902u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-two".into(),
+        WindowId::from(902u64),
+        "attempt",
+    );
     assert!(
         d.app
             .apply_detach_reports(vec![report("cm-two", 129)], ReportOrigin::Live)
@@ -4552,6 +4932,7 @@ fn a_refused_attach_names_its_reason() {
     // A refusal arrives the instant the wrapper exits, so the window it was
     // holding is not "spent" — that is the branch these statuses land in.
     let refused = |token: &str, status: i32| DetachReport {
+        attach_id: Some("attempt".into()),
         host: "box".into(),
         token: token.into(),
         status: Some(status),
@@ -4560,7 +4941,7 @@ fn a_refused_attach_names_its_reason() {
     let apply = |d: &mut TestDashboard, report: DetachReport, wid: u64| {
         let token = report.token.clone();
         d.app
-            .record_window_binding(host.clone(), token, WindowId::from(wid));
+            .record_window_binding(host.clone(), token, WindowId::from(wid), "attempt");
         d.app.apply_detach_reports(vec![report], ReportOrigin::Live);
         d.app.status_msg.clone().expect("a status was set")
     };
@@ -4618,12 +4999,17 @@ fn a_queued_close_waits_out_its_delay_before_going_anywhere() {
     away.window_id = None;
     d.set_sessions(vec![away]);
     d.app.on_window_close = crate::config::OnWindowClose::Close;
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
 
     let queued_at = Instant::now();
     assert!(d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-away".into(),
             status: Some(129),
@@ -4701,8 +5087,12 @@ fn a_queued_close_takes_its_row_with_it_immediately() {
             vec![away],
         )));
     d.app.on_window_close = crate::config::OnWindowClose::Close;
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
 
     let rows = |d: &TestDashboard| {
         d.app
@@ -4715,6 +5105,7 @@ fn a_queued_close_takes_its_row_with_it_immediately() {
 
     assert!(d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-away".into(),
             status: Some(129),
@@ -4781,7 +5172,7 @@ fn a_detach_lowers_the_bit_its_own_attach_raised() {
         )));
     for (token, wid) in [("cm-one", 901u64), ("cm-two", 902)] {
         d.app
-            .record_window_binding(host.clone(), token.into(), WindowId::from(wid));
+            .record_window_binding(host.clone(), token.into(), WindowId::from(wid), "attempt");
     }
 
     // `D` on the first row.
@@ -4791,6 +5182,7 @@ fn a_detach_lowers_the_bit_its_own_attach_raised() {
     d.app.on_window_close = crate::config::OnWindowClose::Detach;
     assert!(d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-two".into(),
             status: Some(129),
@@ -4838,12 +5230,17 @@ fn a_detach_report_retires_the_binding_but_not_the_expectation() {
     away.window_id = None;
     let here = session(2, "/home/test/here", SessionStatus::Idle);
     d.set_sessions(vec![away, here]);
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
     assert!(!d.app.is_detached_row(&d.app.sessions[0].clone()));
 
     let changed = d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-away".into(),
             status: Some(0),
@@ -4875,6 +5272,7 @@ fn a_detach_report_retires_the_binding_but_not_the_expectation() {
     // snapshot prune or a `D` may well have got there first.
     assert!(!d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-away".into(),
             status: Some(0),
@@ -4902,8 +5300,12 @@ fn the_cursor_follows_a_session_across_an_attach_detach_resort() {
     away.window_id = None;
     let here = session(2, "/home/test/here", SessionStatus::Idle);
     d.set_sessions(vec![away, here]);
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
 
     let index_of = |d: &TestDashboard, pid: u32| {
         d.app
@@ -4920,6 +5322,7 @@ fn the_cursor_follows_a_session_across_an_attach_detach_resort() {
     // and the other row rises into the index it vacated.
     assert!(d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-away".into(),
             status: Some(0),
@@ -4941,7 +5344,7 @@ fn the_cursor_follows_a_session_across_an_attach_detach_resort() {
 
     // Re-attaching floats it back out of the tier; the cursor rides along again.
     d.app
-        .record_window_binding(host, "cm-away".into(), WindowId::from(901u64));
+        .record_window_binding(host, "cm-away".into(), WindowId::from(901u64), "attempt");
     assert_eq!(d.app.selected_pid(), Some(1));
     assert_eq!(d.app.table_state.selected(), Some(index_of(&d, 1)));
 
@@ -5006,11 +5409,16 @@ fn a_report_is_judged_by_the_wrappers_clock_not_the_bindings() {
     d.set_sessions(vec![away]);
     // Bound just now, so the binding's own age is milliseconds — the shape a
     // suspend leaves behind, and inside `ATTACH_STARTUP_GRACE`.
-    d.app
-        .record_window_binding(host.clone(), "cm-away".into(), WindowId::from(900u64));
+    d.app.record_window_binding(
+        host.clone(),
+        "cm-away".into(),
+        WindowId::from(900u64),
+        "attempt",
+    );
 
     assert!(d.app.apply_detach_reports(
         vec![DetachReport {
+            attach_id: Some("attempt".into()),
             host: "box".into(),
             token: "cm-away".into(),
             // ssh's mid-session drop — the status that can't decide alone.
@@ -5106,7 +5514,7 @@ fn reconnect_sweep_only_reattaches_expected_sessions() {
     // attached at all.
     d.app
         .window_bindings
-        .record(host.clone(), "cm-1".into(), WindowId::from(9u64));
+        .record(host.clone(), "cm-1".into(), WindowId::from(9u64), None);
     d.app.window_bindings.prune_dead(&Default::default());
 
     // First sighting of the host is the *initial* connect, not a reconnect:
@@ -5515,8 +5923,12 @@ fn reap_departed_windows_covers_remote_attach_pane() {
     s.host = HostId("box".into());
     s.pool_session = Some("cm-1".into());
     s.window_id = None; // a pooled launcher has no local window of its own
-    d.app
-        .record_window_binding(HostId("box".into()), "cm-1".into(), WindowId::from(777u64));
+    d.app.record_window_binding(
+        HostId("box".into()),
+        "cm-1".into(),
+        WindowId::from(777u64),
+        "attempt",
+    );
     // The row has departed: it's absent from the fresh session set.
     assert!(d.app.sessions.is_empty());
     assert_eq!(
@@ -5538,6 +5950,7 @@ fn seed_queues_dead_local_binding_pane_for_reap() {
     assert!(!crate::state::is_process_alive(dead_pid));
     let entries = vec![
         WindowBinding {
+            attach_id: None,
             window_id: WindowId::from(321u64),
             host: HostId::local().0,
             launcher_pid: dead_pid,
@@ -5545,6 +5958,7 @@ fn seed_queues_dead_local_binding_pane_for_reap() {
             terminal: None,
         },
         WindowBinding {
+            attach_id: None,
             window_id: WindowId::from(322u64),
             host: HostId::local().0,
             launcher_pid: std::process::id(), // live → kept
@@ -5552,6 +5966,7 @@ fn seed_queues_dead_local_binding_pane_for_reap() {
             terminal: None,
         },
         WindowBinding {
+            attach_id: None,
             window_id: WindowId::from(777u64),
             host: "box".into(),
             launcher_pid: dead_pid, // remote pid, dead locally, but kept unconditionally
@@ -8970,6 +9385,53 @@ fn host_order_survives_rename_and_removing_the_default_promotes_the_next_row() {
     d.press(KeyCode::Char('y'));
     assert_eq!(d.app.extra_prefs.host_order.as_ref().unwrap(), &["local"]);
     assert!(d.app.default_host_or_local().is_local());
+}
+
+#[test]
+fn the_pooled_tower_host_shows_its_fixed_codex_mode_throughout_edits() {
+    use super::HostField;
+    let mut d = TestDashboard::new(120, 30);
+    d.app.open_host_edit_from(vec![]);
+    let panel = d.app.host_edit.as_mut().unwrap();
+    panel.rows[0].tower = true;
+    panel.rows[0].codex = Some(Default::default());
+    panel.rows[0]
+        .codex_endpoint
+        .set_text("unix://~/legacy.sock");
+    d.press(KeyCode::Enter);
+    let details = d.render();
+    assert!(
+        details.contains("app-server (Tower)") && details.contains("Host Tower configuration"),
+        "{details}"
+    );
+    d.press(KeyCode::Char('e'));
+    let form = d.render();
+    assert!(
+        form.contains("app-server (Tower)") && !form.contains("legacy.sock"),
+        "{form}"
+    );
+    assert_eq!(
+        d.app.host_edit.as_ref().unwrap().focus(),
+        Some(HostField::CodexMode)
+    );
+    d.press(KeyCode::Char(' '));
+    assert!(
+        d.app.host_edit.as_ref().unwrap().rows[0]
+            .codex
+            .as_ref()
+            .unwrap()
+            .mode
+            .is_native()
+    );
+    d.press(KeyCode::Tab);
+    assert_eq!(
+        d.app.host_edit.as_ref().unwrap().focus(),
+        Some(HostField::ShellCommand)
+    );
+    assert!(
+        d.press(KeyCode::Enter).is_none(),
+        "saving other fields must not write Miao's Codex policy"
+    );
 }
 
 #[test]
@@ -12685,6 +13147,7 @@ fn pruning_a_dead_window_rewrites_the_bindings_file() {
         HostId("box".into()),
         "cm-claude-1".into(),
         WindowId::from(300u64),
+        "attempt",
     );
     d.app.write_window_bindings_file();
     let on_disk: Vec<WindowBinding> =
@@ -12979,7 +13442,7 @@ fn rejected_cleanup_restores_the_optimistic_row_and_keeps_its_window_binding() {
     let remote = RemoteBackend::unconnected_for_tests(host.clone(), vec![row.clone()]);
     d.app.backends.push(Backend::Remote(remote));
     d.app
-        .record_window_binding(host.clone(), "test-pool".into(), window.clone());
+        .record_window_binding(host.clone(), "test-pool".into(), window.clone(), "attempt");
     d.app.backends.last().unwrap().presume_killed(&key);
     assert!(
         d.app
@@ -13000,6 +13463,7 @@ fn rejected_cleanup_restores_the_optimistic_row_and_keeps_its_window_binding() {
                 id: window.clone(),
                 pid: None,
                 binding_token: Some("test-pool".into()),
+                attach_id: Some("attempt".into()),
             }),
         },
     );

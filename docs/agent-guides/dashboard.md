@@ -37,12 +37,16 @@ local rationale remains beside the implementation.
   Foreign rows are dimmed, window operations inert, and their bindings carried
   verbatim through rewrites. Ghostty surface IDs are UUIDs; `ghostty_identity`
   explains why it needs no instance namespace.
+- Give each attach wrapper a fresh ID before terminal spawn and persist it with
+  the window binding. A report can retire only its own opening. Older wrappers
+  without an ID rely on the terminal snapshot for pruning. Starting a reattach
+  revokes the old opening's delayed session close.
 - Retire a binding before closing its window programmatically. Otherwise the
   detach report looks like a user close and `[remote] on_window_close` can end
   the session. Only status `129` is a user close: ssh's `255` means a dropped
   link and `0` an in-session detach, both preserving the session. Reports drained
   at startup never end sessions; a quitting terminal SIGHUPs all attach windows.
-- Keep `trap 'r 129' HUP` separate from the attach wrapper's `EXIT` trap. A
+- Keep `trap 'stop 129' HUP` separate from the attach wrapper's `EXIT` trap. A
   terminal closing the pty master can signal only the session leader, leaving
   ssh to exit `255`; inheriting that status misclassifies a deliberate close.
 - Use `ATTACH_REPORT_SCRIPT` to hold an exited attach command. Kitty's `--hold`

@@ -26,10 +26,13 @@ struct State {
     errors: Vec<String>,
 }
 
+type CodexLookup = dyn Fn(usize) -> anyhow::Result<Vec<ResumeCandidate>> + Send + Sync;
+
 pub struct Inventory {
     state: Mutex<State>,
     refresh: Mutex<()>,
     parsers: Vec<Mutex<AgentCache>>,
+    codex_lookup: Option<Box<CodexLookup>>,
 }
 
 impl Default for Inventory {
@@ -38,6 +41,7 @@ impl Default for Inventory {
             state: Mutex::default(),
             refresh: Mutex::default(),
             parsers: AgentKind::ALL.iter().map(|_| Mutex::default()).collect(),
+            codex_lookup: None,
         }
     }
 }
@@ -45,6 +49,17 @@ impl Default for Inventory {
 impl Inventory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Use the hosting backend's Codex history alongside the ordinary agent
+    /// inventories, with the same cache and concurrent-refresh semantics.
+    pub fn with_codex_lookup(
+        lookup: impl Fn(usize) -> anyhow::Result<Vec<ResumeCandidate>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            codex_lookup: Some(Box::new(lookup)),
+            ..Self::default()
+        }
     }
 
     pub fn snapshot(&self, limit: usize, per_agent: bool) -> Option<Snapshot> {
@@ -55,6 +70,11 @@ impl Inventory {
     pub fn refresh(&self, limit: usize, per_agent: bool) -> Snapshot {
         let config = crate::config::AgentConfig::load();
         self.refresh_with(limit, per_agent, |agent, limit, cache| {
+            if agent == AgentKind::Codex
+                && let Some(lookup) = &self.codex_lookup
+            {
+                return lookup(limit);
+            }
             agent.configure(&config)?.list_resumable(limit, cache)
         })
     }

@@ -30,9 +30,10 @@
 //! that a report always finds something to answer.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::state::HostId;
+use crate::state::{DetachReport, HostId};
 use crate::terminal::WindowId;
 
 /// Identifies one bound session: its host plus the binding **token** — the pool
@@ -48,6 +49,7 @@ pub(crate) struct BindingKey {
 
 /// A bound window, plus when the dashboard opened it.
 struct Bound {
+    attach_id: Option<String>,
     window: WindowId,
     /// Feeds [`RetiredBinding::held_for`], which tells an attach that ran and
     /// then ended from one that died on arrival.
@@ -61,6 +63,7 @@ impl Bound {
     /// whichever detector happened to notice.
     fn retire(self) -> RetiredBinding {
         RetiredBinding {
+            attach_id: self.attach_id,
             window: self.window,
             held_for: self.since.elapsed(),
         }
@@ -73,6 +76,7 @@ impl Bound {
 /// than the raw `Instant` — the policy is the dashboard's, the bookkeeping is
 /// this module's.
 pub(crate) struct RetiredBinding {
+    attach_id: Option<String>,
     pub(crate) window: WindowId,
     pub(crate) held_for: Duration,
 }
@@ -96,6 +100,20 @@ pub(crate) struct RetiredBinding {
 /// dashboard alive.
 const PRUNE_REPORT_GRACE: Duration = Duration::from_secs(10);
 
+struct Opening {
+    id: Weak<str>,
+    order: u64,
+    report: Option<DetachReport>,
+    /// A reservation can return its pool token after a newer attach or detach
+    /// for that row. A late spawn completion must respect the newer request.
+    superseded: HashSet<BindingKey>,
+}
+
+pub(crate) enum SpawnCompletion {
+    Bind(Option<DetachReport>),
+    Superseded,
+}
+
 /// `(host, token) → local window` for every session the dashboard has a window
 /// for. Nested `host → (token → window)` so `window_for`/`remove` probe by
 /// `&HostId` then `&str` without allocating a [`BindingKey`]. Invariant: an
@@ -105,6 +123,10 @@ const PRUNE_REPORT_GRACE: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub(crate) struct WindowBindings {
     by_host: HashMap<HostId, HashMap<String, Bound>>,
+    /// The spawn owns the ID until the UI binds its window. A failed or
+    /// cancelled spawn drops it and any early report expires with it.
+    opening: HashMap<String, Opening>,
+    next_order: u64,
     /// Sessions the dashboard **expects** to be holding an attach window for.
     ///
     /// Deliberately outlives the window itself: [`WindowBindings::prune_dead`]
@@ -124,6 +146,72 @@ pub(crate) struct WindowBindings {
 }
 
 impl WindowBindings {
+    /// Mint the identity before the terminal starts the wrapper. A UUID stays
+    /// unique across dashboard restarts and terminal window ID reuse.
+    pub(crate) fn begin_attempt(&mut self) -> Arc<str> {
+        self.opening
+            .retain(|_, opening| opening.id.strong_count() != 0);
+        self.next_order += 1;
+        let id: Arc<str> = format!("L{}", uuid::Uuid::new_v4()).into();
+        self.opening.insert(
+            id.to_string(),
+            Opening {
+                id: Arc::downgrade(&id),
+                order: self.next_order,
+                report: None,
+                superseded: HashSet::new(),
+            },
+        );
+        id
+    }
+
+    pub(crate) fn defer_opening_report(&mut self, report: &DetachReport) -> bool {
+        let Some(opening) = report
+            .attach_id
+            .as_deref()
+            .and_then(|id| self.opening.get_mut(id))
+        else {
+            return false;
+        };
+        if opening.id.strong_count() == 0 {
+            return false;
+        }
+        opening.report.get_or_insert_with(|| report.clone());
+        true
+    }
+
+    pub(crate) fn finish_attempt(
+        &mut self,
+        id: &str,
+        host: &HostId,
+        token: &str,
+    ) -> SpawnCompletion {
+        let Some(opening) = self.opening.remove(id) else {
+            return SpawnCompletion::Bind(None);
+        };
+        let key = BindingKey {
+            host: host.clone(),
+            token: token.to_string(),
+        };
+        if opening.superseded.contains(&key) {
+            return SpawnCompletion::Superseded;
+        }
+        // Two reservations can return the same reusable token. A newer
+        // completion claims it even if the previous spawn is still in flight.
+        for older in self
+            .opening
+            .values_mut()
+            .filter(|other| other.order < opening.order)
+        {
+            older.superseded.insert(key.clone());
+        }
+        SpawnCompletion::Bind(
+            opening
+                .report
+                .filter(|r| r.host == host.0 && r.token == token),
+        )
+    }
+
     /// Lift the binding for `(host, token)` out of the live map, dropping the
     /// host entry when that was its last token.
     ///
@@ -145,7 +233,13 @@ impl WindowBindings {
 
     /// Record (or replace) the local window bound to a session's token, and
     /// remember that this session is expected to stay attached.
-    pub(crate) fn record(&mut self, host: HostId, token: String, window: WindowId) {
+    pub(crate) fn record(
+        &mut self,
+        host: HostId,
+        token: String,
+        window: WindowId,
+        attach_id: Option<String>,
+    ) {
         let key = BindingKey {
             host: host.clone(),
             token: token.clone(),
@@ -158,6 +252,7 @@ impl WindowBindings {
         self.by_host.entry(host).or_default().insert(
             token,
             Bound {
+                attach_id,
                 window,
                 since: Instant::now(),
             },
@@ -177,12 +272,27 @@ impl WindowBindings {
             token: token.to_string(),
         };
         self.expected.remove(&key);
-        // And it forgets any pruned remnant, which is what keeps `D` from
-        // killing: `D` retires *then* closes the window, so the 129 that follows
-        // must find nothing to answer — including in the grace map, in case a
-        // snapshot prune had already retired this same binding moments earlier.
-        self.recently_pruned.remove(&key);
-        self.take(host, token).map(|b| b.window)
+        self.supersede(&key)
+    }
+
+    /// A replacement or explicit detach revokes the old wrapper's ability
+    /// to close this session, even if the snapshot already retired its window.
+    pub(crate) fn supersede(&mut self, key: &BindingKey) -> Option<WindowId> {
+        self.recently_pruned.remove(key);
+        self.take(&key.host, &key.token).map(|b| b.window)
+    }
+
+    pub(crate) fn supersede_openings(&mut self, host: &HostId, token: &str) {
+        self.opening.retain(|_, opening| {
+            if opening.id.strong_count() == 0 {
+                return false;
+            }
+            opening.superseded.insert(BindingKey {
+                host: host.clone(),
+                token: token.to_string(),
+            });
+            true
+        });
     }
 
     /// Retire the binding for `(host, token)` because a **detach report** says
@@ -198,14 +308,22 @@ impl WindowBindings {
     /// A binding the snapshot already retired is answered from the grace map
     /// instead, once, for [`PRUNE_REPORT_GRACE`] — the module doc says why the
     /// report must not go unanswered merely because it lost that race.
-    pub(crate) fn prune_token(&mut self, host: &HostId, token: &str) -> Option<RetiredBinding> {
-        if let Some(bound) = self.take(host, token) {
-            return Some(bound.retire());
+    pub(crate) fn prune_token(
+        &mut self,
+        host: &HostId,
+        token: &str,
+        attach_id: &str,
+    ) -> Option<RetiredBinding> {
+        if self.attach_id_for(host, token) == Some(attach_id) {
+            return self.take(host, token).map(Bound::retire);
         }
         let key = BindingKey {
             host: host.clone(),
             token: token.to_string(),
         };
+        if self.recently_pruned.get(&key)?.0.attach_id.as_deref() != Some(attach_id) {
+            return None;
+        }
         let (retired, at) = self.recently_pruned.remove(&key)?;
         (at.elapsed() < PRUNE_REPORT_GRACE).then_some(retired)
     }
@@ -226,6 +344,10 @@ impl WindowBindings {
     /// `(host, token)` pairs the current rows carry.
     pub(crate) fn retain_expected(&mut self, live: &HashSet<BindingKey>) {
         self.expected.retain(|k| live.contains(k));
+    }
+
+    pub(crate) fn attach_id_for(&self, host: &HostId, token: &str) -> Option<&str> {
+        self.by_host.get(host)?.get(token)?.attach_id.as_deref()
     }
 
     /// The local window bound to this session's token, if any.
@@ -299,8 +421,8 @@ mod tests {
     #[test]
     fn record_then_lookup_is_host_qualified() {
         let mut b = WindowBindings::default();
-        b.record(host("h1"), "sess".into(), win("w1"));
-        b.record(host("h2"), "sess".into(), win("w2"));
+        b.record(host("h1"), "sess".into(), win("w1"), Some("w1".into()));
+        b.record(host("h2"), "sess".into(), win("w2"), Some("w2".into()));
         // Same session name on different hosts must not collide.
         assert_eq!(b.window_for(&host("h1"), "sess"), Some(&win("w1")));
         assert_eq!(b.window_for(&host("h2"), "sess"), Some(&win("w2")));
@@ -311,8 +433,8 @@ mod tests {
     #[test]
     fn remove_drops_only_the_matching_binding() {
         let mut b = WindowBindings::default();
-        b.record(host("h1"), "sess".into(), win("w1"));
-        b.record(host("h2"), "sess".into(), win("w2"));
+        b.record(host("h1"), "sess".into(), win("w1"), Some("w1".into()));
+        b.record(host("h2"), "sess".into(), win("w2"), Some("w2".into()));
         // Removing one host's binding returns its window and leaves the other.
         assert_eq!(b.remove(&host("h1"), "sess"), Some(win("w1")));
         assert_eq!(b.window_for(&host("h1"), "sess"), None);
@@ -324,8 +446,8 @@ mod tests {
     #[test]
     fn record_replaces_window_for_same_session() {
         let mut b = WindowBindings::default();
-        b.record(host("h1"), "sess".into(), win("w1"));
-        b.record(host("h1"), "sess".into(), win("w2"));
+        b.record(host("h1"), "sess".into(), win("w1"), Some("w1".into()));
+        b.record(host("h1"), "sess".into(), win("w2"), Some("w2".into()));
         assert_eq!(b.window_for(&host("h1"), "sess"), Some(&win("w2")));
         assert_eq!(b.len(), 1);
     }
@@ -333,9 +455,9 @@ mod tests {
     #[test]
     fn prune_dead_drops_and_returns_unbacked_windows() {
         let mut b = WindowBindings::default();
-        b.record(host("h1"), "live".into(), win("w1"));
-        b.record(host("h1"), "dead".into(), win("w2"));
-        b.record(host("h2"), "also-dead".into(), win("w3"));
+        b.record(host("h1"), "live".into(), win("w1"), Some("w1".into()));
+        b.record(host("h1"), "dead".into(), win("w2"), Some("w2".into()));
+        b.record(host("h2"), "also-dead".into(), win("w3"), Some("w3".into()));
 
         let live: HashSet<WindowId> = [win("w1")].into_iter().collect();
         let mut dropped = b.prune_dead(&live);
@@ -355,24 +477,27 @@ mod tests {
     #[test]
     fn a_pruned_binding_answers_one_late_report() {
         let mut b = WindowBindings::default();
-        b.record(host("h1"), "a".into(), win("w1"));
+        b.record(host("h1"), "a".into(), win("w1"), Some("w1".into()));
         b.prune_dead(&HashSet::new());
 
-        let recovered = b.prune_token(&host("h1"), "a").expect("the late report");
+        assert!(b.prune_token(&host("h1"), "a", "older").is_none());
+        let recovered = b
+            .prune_token(&host("h1"), "a", "w1")
+            .expect("the late report");
         assert_eq!(recovered.window, win("w1"));
         assert!(
-            b.prune_token(&host("h1"), "a").is_none(),
+            b.prune_token(&host("h1"), "a", "w1").is_none(),
             "and only once — a second report has nothing left to retire"
         );
 
         // `D` is the ordering the close policy leans on: retire, then close the
         // window. A prune that already retired the binding must not leave a
         // remnant for the 129 that follows.
-        b.record(host("h1"), "b".into(), win("w2"));
+        b.record(host("h1"), "b".into(), win("w2"), Some("w2".into()));
         b.prune_dead(&HashSet::new());
         b.remove(&host("h1"), "b");
         assert!(
-            b.prune_token(&host("h1"), "b").is_none(),
+            b.prune_token(&host("h1"), "b", "w2").is_none(),
             "an explicit detach forgets the pruned remnant too"
         );
 
@@ -380,16 +505,17 @@ mod tests {
         // the prune just retired, and the live binding must be the only thing
         // left to answer for it — a remnant behind it would retire the *new*
         // window on a report about the old one.
-        b.record(host("h1"), "c".into(), win("w3"));
+        b.record(host("h1"), "c".into(), win("w3"), Some("w3".into()));
         b.prune_dead(&HashSet::new());
-        b.record(host("h1"), "c".into(), win("w4"));
+        b.record(host("h1"), "c".into(), win("w4"), Some("w4".into()));
+        assert!(b.prune_token(&host("h1"), "c", "w3").is_none());
         assert_eq!(
-            b.prune_token(&host("h1"), "c").map(|r| r.window),
+            b.prune_token(&host("h1"), "c", "w4").map(|r| r.window),
             Some(win("w4")),
             "the live binding answers first"
         );
         assert!(
-            b.prune_token(&host("h1"), "c").is_none(),
+            b.prune_token(&host("h1"), "c", "w4").is_none(),
             "and the re-attach had already cleared the earlier prune's remnant"
         );
     }
@@ -400,8 +526,8 @@ mod tests {
     #[test]
     fn expectation_survives_a_dead_window_but_not_an_explicit_detach() {
         let mut b = WindowBindings::default();
-        b.record(host("h1"), "a".into(), win("w1"));
-        b.record(host("h1"), "b".into(), win("w2"));
+        b.record(host("h1"), "a".into(), win("w1"), Some("w1".into()));
+        b.record(host("h1"), "b".into(), win("w2"), Some("w2".into()));
         assert!(b.expected_without_window(&host("h1")).is_empty());
 
         // Both windows died with the link — both are still expected, so both
@@ -412,7 +538,7 @@ mod tests {
         assert_eq!(pending, vec!["a".to_string(), "b".to_string()]);
 
         // A deliberate detach of `a` retires the expectation for good.
-        b.record(host("h1"), "a".into(), win("w3"));
+        b.record(host("h1"), "a".into(), win("w3"), Some("w3".into()));
         b.remove(&host("h1"), "a");
         assert_eq!(
             b.expected_without_window(&host("h1")),
@@ -429,9 +555,14 @@ mod tests {
         let mut b = WindowBindings::default();
         // A local `launch_id` binding must not read as a remote attachment —
         // otherwise the reload loop would snapshot the terminal every reload.
-        b.record(HostId::local(), "L1-1".into(), win("w1"));
+        b.record(HostId::local(), "L1-1".into(), win("w1"), Some("w1".into()));
         assert!(!b.has_remote());
-        b.record(host("remote"), "pool-a".into(), win("w2"));
+        b.record(
+            host("remote"),
+            "pool-a".into(),
+            win("w2"),
+            Some("w2".into()),
+        );
         assert!(b.has_remote());
         // Dropping the remote binding clears has_remote (its host entry is
         // removed since it was the last token there).
@@ -443,8 +574,8 @@ mod tests {
     #[test]
     fn prune_with_all_live_drops_nothing() {
         let mut b = WindowBindings::default();
-        b.record(host("h1"), "a".into(), win("w1"));
-        b.record(host("h1"), "b".into(), win("w2"));
+        b.record(host("h1"), "a".into(), win("w1"), Some("w1".into()));
+        b.record(host("h1"), "b".into(), win("w2"), Some("w2".into()));
         let live: HashSet<WindowId> = [win("w1"), win("w2")].into_iter().collect();
         assert!(b.prune_dead(&live).is_empty());
         assert_eq!(b.len(), 2);

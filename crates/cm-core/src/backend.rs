@@ -474,7 +474,7 @@ impl LocalBackend {
         self.canonical_resume(snapshot)
     }
 
-    fn canonical_resume(
+    pub fn canonical_resume(
         &self,
         mut snapshot: crate::resume::Snapshot,
     ) -> (Vec<ResumeCandidate>, Vec<String>) {

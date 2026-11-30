@@ -120,6 +120,10 @@ enum Commands {
         #[arg(long)]
         token: String,
 
+        /// Unique identifier of this attach wrapper. Older wrappers omit it.
+        #[arg(long)]
+        attach_id: Option<String>,
+
         /// The attach command's exit status, which tells a session that ran and
         /// ended from one that was refused on arrival — the wrapper holds the
         /// latter's window open so its error stays readable.
@@ -272,6 +276,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Some(Commands::AttachExited {
             host,
             token,
+            attach_id,
             status,
             held_secs,
         }) => {
@@ -281,7 +286,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             // must not block, must not need the dashboard to be reachable, and
             // must survive the dashboard being restarted between the write and
             // the read.
-            state::write_detach_report(&host, &token, status, held_secs);
+            state::write_detach_report(&host, &token, attach_id, status, held_secs);
             Ok(())
         }
         Some(Commands::Focus { window_id }) => {

@@ -882,8 +882,12 @@ and the read. Three properties earn it:
   still exist", which is local knowledge — no host round trip can answer it
   better, and the host's own `attached` bit answers a different question (see
   §10.2).
-- **It cannot invent a binding**, only retire one. A report for a binding we no
-  longer hold (the prune or a `D` got there first) is a no-op.
+- **Each opening has its own ID.** The dashboard creates it before spawning the
+  wrapper and saves it in the binding. An early report waits for the spawn to
+  return the window ID. A matching report can retire a live binding or one
+  recently pruned by the terminal snapshot. Explicit detach and reattach both
+  revoke the old wrapper's claim. Legacy reports without an ID leave pruning
+  to the snapshot.
 
 **The wrapper also decides whether its window survives the attach.** A window
 left behind is a corpse: it shows a dead session's last frame while the row reads
@@ -958,11 +962,13 @@ same distinction the rest of this section turns on — *the attach ended* versus
   window one of two ways. It may `killpg(SIGHUP)` the foreground group, which
   kills ssh with the signal and yields 129 of its own accord; or it may simply
   close the pty master, which by POSIX signals the *session leader* alone — the
-  wrapper. ssh is then never signalled: it finds its tty gone and exits **255**,
-  identical to a dropped link. A wrapper passing `$?` through therefore read
+  wrapper. An unsignalled ssh can exit **255** or keep waiting on its
+  multiplexed connection. The wrapper passes the pane's stdin through to the
+  client and uses the interruptible shell `wait` builtin. On HUP it stops the
+  local client and reports 129. A wrapper passing `$?` through therefore read
   every deliberate close on that second route as a network failure and detached
   instead of closing, which is exactly the bug this rule exists to prevent.
-  `trap 'r 129' HUP` makes the two routes agree, and which one a given terminal
+  `trap 'stop 129' HUP` makes the two routes agree, and which one a given terminal
   picks stops mattering. ssh's 255 still covers a genuine dropped link and a
   failure to connect; `0` is an in-session detach or a steal; `130`/`143` arrive
   by routes that aren't a window closing. None of them end a session — the
@@ -985,6 +991,13 @@ same distinction the rest of this section turns on — *the attach ended* versus
   question ("is this terminal going away?") has no authoritative answer that
   survives the terminal going away.
 
+For a new window closed before its first dashboard row, Miao checks the
+connected backend's subscription directly. A legacy pool reservation has a
+unique name for that daemon lifetime, so it can wait for the first launcher
+key until the original 30-second launch confirmation deadline. Reattachment
+or connection loss cancels the wait. Tower can resume another worker under
+the same ID, so Miao only uses a Tower row the subscription already received.
+
 Within those, closing a *tab* still closes the windows in it, so under `stacked`
 one gesture ends every session sharing `miao:sessions`. That is the policy
 working, not a bug, and the run loop says how many it closed.
@@ -994,7 +1007,8 @@ working, not a bug, and the run loop says how many it closed.
 finally goes out, so `presume_killed` moves one step earlier than `X` makes it.
 The guard is against a quitting terminal, not against a user who might change
 their mind, and a dashboard that dies inside the delay drops the presumption and
-the queued close together. Left visible instead, that second was the whole of
+the queued close together. A reattach begun during the delay restores the row
+and cancels the kill before opening the new window. Left visible instead, that second was the whole of
 what closing a remote window looked like: the binding is retired at the report,
 so the row sank into the detached tier still wearing the pool's `attached = true`
 — and detached-plus-attached is this dashboard's spelling of *another terminal
@@ -1018,7 +1032,7 @@ ssh judged it by the minutes it had been awake for: inside the grace, so filed a
 a refusal, so the window stayed. That is the same event as the `--hold` fish
 prompt above, and it wanted fixing in both places.
 
-The script takes the exe, host, token, grace and attach argv as **positional
+The script takes the exe, host, token, attach ID, grace and attach argv as **positional
 parameters** — nothing is interpolated into it. The attach argv holds ssh options
 and a session name, and splicing those into a script is how quoting bugs become
 command injection. A `$d` latch keeps the EXIT/HUP pair from reporting twice.
@@ -1249,7 +1263,10 @@ the connection writer with subscription updates and other replies. A dedicated
 reader retains partially received frames across those completions.
 
 The Hosts panel always includes **localhost**, even without a local pool. Its
-Codex editor writes this machine's `[codex]` section. Remote rows use additive
+Codex editor writes this machine's `[codex]` section for direct-local and
+built-in pooled launches. Tower daemon rows show the fixed app-server mode.
+The `tower_codex` field in `ListResumable` and its reply selects and confirms
+inventory from the execution host's Tower endpoint. Remote rows use additive
 `GetCodexConfig` / `SetCodexConfig` requests and a `CodexConfig` reply; endpoints
 inside the reply use host-canonical `~` paths. Older servers that ignore these
 requests show settings as unavailable. Mode changes affect new launches and
@@ -1800,10 +1817,12 @@ what the steal confirm and the reconnect sweep act on. No seeding is needed —
 the pool is a thread of the daemon's own process, so a daemon only now starting
 hosts no sessions and the hooks have seen every one that can exist.
 
-The one remaining sample is the attach wrapper's busy pre-check, which runs in a
-separate short-lived process and so can only ask. It stays racy on purpose: a
-wrong "busy" costs a retry, and a wrong "free" falls through to libshpool's own
-refusal. What makes that acceptable is that the attach attempt is the only
+The attach client's busy pre-check runs in a separate short-lived process.
+When the pool still holds the lock after its previous client has exited or
+disconnected, the client rechecks for up to one second. If the holder is live
+or unidentified, the requester receives the usual busy refusal. Concurrent
+attaches can still race between the check and libshpool taking the lock.
+The attach attempt is the only
 operation that actually takes the lock — it is a transaction, not an
 observation — so its answer is authoritative, and §6 spends it: `ATTACH_EXIT_BUSY`
 names the reason in the dashboard and corrects the row it came from. An attach of

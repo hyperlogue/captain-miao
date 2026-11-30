@@ -620,7 +620,11 @@ fn start_resume_load(app: &mut App, inboxes: &mut LoopInboxes, host: HostId, res
         Some(app.notify(Level::Progress, format!("Loading sessions…\n{}", host.0)));
     inboxes.resume_seq += 1;
     let seq = inboxes.resume_seq;
-    let cached = app.resume_cache.get(&host).cloned().unwrap_or_default();
+    let mut cached = app.resume_cache.get(&host).cloned().unwrap_or_default();
+    if matches!(app.backend_for(&host), Some(Backend::Remote(remote)) if remote.tower_enabled()) {
+        // The host may have changed Tower's endpoint since the last picker.
+        cached.retain(|row| row.agent != AgentKind::Codex);
+    }
     if reseed {
         app.reseed_resume_picker(host.clone(), cached);
     } else {
@@ -1044,15 +1048,7 @@ fn start_kill(
         app.set_status(format!("Unknown host {}", host.0), true);
         return false;
     };
-    let window = window.map(|(id, pid)| KillWindow {
-        id,
-        pid,
-        binding_token: app
-            .sessions
-            .iter()
-            .find(|s| s.host == host && s.key() == key)
-            .and_then(|s| s.binding_token().map(str::to_owned)),
-    });
+    let window = window.and_then(|(id, pid)| kill_window(app, &host, &key, id, pid));
     backend.presume_killed(&key);
     let task = backend.kill_session(key.clone(), CleanupPolicy::ForceIfUnavailable);
     let tx = inboxes.kill_tx.clone();
@@ -1143,9 +1139,46 @@ pub(super) fn apply_kill_result(app: &mut App, result: KillResult) {
     }
 }
 
+/// Capture the owner before sending cleanup. A pooled host can resume the same
+/// session ID and a terminal can reuse its pane ID while the RPC is pending.
+fn kill_window(
+    app: &App,
+    host: &HostId,
+    key: &SessionKey,
+    id: WindowId,
+    pid: Option<u32>,
+) -> Option<KillWindow> {
+    let row = app
+        .sessions
+        .iter()
+        .find(|row| &row.host == host && &row.key() == key)?;
+    let token = row.binding_token();
+    if let Some(token) = token
+        && app.window_bindings.window_for(host, token) != Some(&id)
+    {
+        return None;
+    }
+    Some(KillWindow {
+        id,
+        pid,
+        binding_token: token.map(str::to_owned),
+        attach_id: token
+            .and_then(|token| app.window_bindings.attach_id_for(host, token))
+            .map(str::to_owned),
+    })
+}
+
 fn finish_kill_window(app: &mut App, host: &HostId, window: KillWindow) {
     if let Some(token) = window.binding_token {
-        app.retire_window_binding(host, &token);
+        if app.window_bindings.window_for(host, &token) != Some(&window.id)
+            || app.window_bindings.attach_id_for(host, &token) != window.attach_id.as_deref()
+        {
+            return;
+        }
+        // Only retire the view just killed. An outstanding spawn can already
+        // belong to a replacement with the same session token.
+        app.window_bindings.remove(host, &token);
+        app.mark_dirty(super::Cursor::FollowSession);
     }
     close_window_when_free(window.id, window.pid);
 }
@@ -1429,7 +1462,7 @@ fn launch_window(
         &cfg.launcher.new_tab_title
     };
     super::launch::WindowLaunch {
-        local_token: app.mint_launch_id(),
+        local_token: app.window_bindings.begin_attempt(),
         host: host.clone(),
         cwd: cwd.to_string(),
         home: app.home_dir.clone(),
@@ -1438,8 +1471,17 @@ fn launch_window(
     }
 }
 
-fn record_launch_window(app: &mut App, host: HostId, token: String, result: terminal::SpawnResult) {
-    if let Some(window) = result.window {
+fn record_launch_window(
+    app: &mut App,
+    host: HostId,
+    token: String,
+    result: terminal::SpawnResult,
+    attach_id: &str,
+) -> bool {
+    let Some(window) = result.window else {
+        return false;
+    };
+    if app.record_window_binding(host.clone(), token.clone(), window.clone(), attach_id) {
         // Background spawning can receive FailedToStart before Kitty returns
         // the window id. The reload already saw the status transition but had
         // no binding to focus; finish that one-time notification now.
@@ -1452,10 +1494,12 @@ fn record_launch_window(app: &mut App, host: HostId, token: String, result: term
         {
             app.failed_launch_focus_queue.push(window.clone());
         }
-        app.record_window_binding(host, token, window.clone());
         if let Some(tab) = result.tab {
             app.window_tab_cache.insert(window, tab);
         }
+        true
+    } else {
+        false
     }
 }
 
@@ -1500,7 +1544,7 @@ fn start_new_session(
         format!("Opening session…\n{}: {cwd}", host.0),
     );
     app.launch_notices
-        .insert(window.local_token.clone(), notice);
+        .insert(window.local_token.to_string(), notice);
     app.launches.start(
         super::launch::Request {
             agent,
@@ -1542,13 +1586,14 @@ fn start_resume_session(
                 result.window.is_some(),
                 "Resume failed: terminal returned no window id"
             );
-            Ok((token, result))
+            Ok((token, result, launch.local_token))
         },
-        move |app, (token, result)| {
+        move |app, (token, result, attach_id)| {
             let id = result.window.clone().unwrap();
-            record_launch_window(app, host, token, result);
-            app.pending_focus_window = Some((id.clone(), Instant::now()));
-            start_focus(app, id);
+            if record_launch_window(app, host, token, result, &attach_id) {
+                app.pending_focus_window = Some((id.clone(), Instant::now()));
+                start_focus(app, id);
+            }
         },
     );
 }
@@ -1575,7 +1620,7 @@ fn poll_launches(app: &mut App, fs_dirty: &mut bool) -> bool {
         app.mark_dirty(super::Cursor::FollowSession);
     }
     for finished in progress.finished {
-        if let Some(notice) = app.launch_notices.remove(&finished.launch_id) {
+        if let Some(notice) = app.launch_notices.remove(finished.launch_id.as_ref()) {
             match &finished.result {
                 Ok(_) => app.notifications.remove(notice),
                 Err(error) => {
@@ -1585,8 +1630,13 @@ fn poll_launches(app: &mut App, fs_dirty: &mut bool) -> bool {
         }
         match finished.result {
             Ok(result) => {
-                record_launch_window(app, finished.host, finished.token.unwrap(), result);
-                app.apply_detach_reports(finished.reports, ReportOrigin::Live);
+                record_launch_window(
+                    app,
+                    finished.host,
+                    finished.token.unwrap(),
+                    result,
+                    &finished.launch_id,
+                );
                 // The real row may have arrived before the window result. Reload
                 // even without a fresh host event so binding and selection settle.
                 *fs_dirty = true;
@@ -1685,6 +1735,16 @@ async fn attach_pool_session(
         );
         return false;
     }
+    if let Some(window) = app
+        .window_bindings
+        .window_for(&host, &pool_session)
+        .cloned()
+    {
+        if focus {
+            start_focus(app, window);
+        }
+        return false;
+    }
     // Resolve the plan before the match so the backend borrow ends before `app`
     // is touched again.
     let plan = app
@@ -1706,7 +1766,18 @@ async fn attach_pool_session(
     // all. With no resolvable exe the report is skipped (the periodic prune
     // covers it), but the wrapper still runs: it owns the hold.
     let exe = crate::backend::reporter_exe();
-    let argv = crate::backend::report_on_exit_argv(argv, exe.as_deref(), &host.0, &pool_session);
+    let key = format!("attach:{}:{pool_session}", host.0);
+    if app.operations.contains(&key) {
+        return false;
+    }
+    let attach_id = app.begin_reattach(&host, &pool_session);
+    let argv = crate::backend::report_on_exit_argv(
+        argv,
+        exe.as_deref(),
+        &host.0,
+        &pool_session,
+        &attach_id,
+    );
     let spec = SpawnSpec {
         cwd: app.home_dir.clone(),
         // An attach window is a session view, so it gets the current session
@@ -1725,7 +1796,6 @@ async fn attach_pool_session(
         stack: true,
     };
     let selected = app.selected_key();
-    let key = format!("attach:{}:{pool_session}", host.0);
     app.start_operation(
         key,
         format!("Opening attach window…\n{}: {pool_session}", host.0),
@@ -1740,7 +1810,9 @@ async fn attach_pool_session(
         }),
         move |app, result| {
             let id = result.window.clone().unwrap();
-            app.record_window_binding(host, pool_session, id.clone());
+            if !app.record_window_binding(host, pool_session, id.clone(), &attach_id) {
+                return;
+            }
             if let Some(tab) = result.tab {
                 app.window_tab_cache.insert(id.clone(), tab);
             }
@@ -1908,14 +1980,21 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
     let ready = app.restart_ready.pop_front();
     let mut job = if let Some((mut job, result)) = ready {
         match result {
-            Ok((token, result)) => {
-                if let Some(id) = result.window.clone() {
+            Ok((token, result, attach_id)) => {
+                let window = result.window.clone();
+                if record_launch_window(
+                    app,
+                    job.spec.host.clone(),
+                    token.clone(),
+                    result,
+                    &attach_id,
+                ) && let Some(id) = window
+                {
                     if !job.spec.flags.is_default() {
                         app.pending_flag_restores.insert(id.clone(), job.spec.flags);
                     }
                     app.pending_focus_window = Some((id, Instant::now()));
                 }
-                record_launch_window(app, job.spec.host.clone(), token.clone(), result);
                 job.replacement_token = Some(token);
                 job.reuse_replacement = true;
                 job
@@ -1931,16 +2010,11 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
         return false;
     };
     let spec = job.spec.clone();
-    if !job.cleanup_confirmed {
-        job.window = spec.window_id.clone().map(|id| KillWindow {
-            id,
-            pid: spec.window_pid,
-            binding_token: app
-                .sessions
-                .iter()
-                .find(|s| s.host == spec.host && s.key() == spec.key)
-                .and_then(|s| s.binding_token().map(str::to_owned)),
-        });
+    if !job.cleanup_confirmed && job.window.is_none() {
+        job.window = spec
+            .window_id
+            .clone()
+            .and_then(|id| kill_window(app, &spec.host, &spec.key, id, spec.window_pid));
     }
     if job.needs_cleanup_before_launch() {
         match app.backend_for(&spec.host) {
@@ -1987,7 +2061,7 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
                         result.window.is_some(),
                         "Restart failed: terminal returned no window id"
                     );
-                    Ok::<_, anyhow::Error>((token, result))
+                    Ok::<_, anyhow::Error>((token, result, launch.local_token))
                 }
                 .await
                 .map_err(|e| e.to_string());
@@ -2329,16 +2403,16 @@ async fn reload_pass(
     // refresh (a new/moved local window is unresolved) and the remote
     // detach prune (a live remote attachment whose window may have died).
     // Fetch it at most once so a reload needing both pays a single
-    // `kitten @ ls`. The detach prune is gated on holding a *remote*
-    // binding — a local `launch_id` binding GCs via the row's own state
+    // `kitten @ ls`. The detach prune is gated on holding a pooled
+    // binding — an unpooled local launcher GCs via the row's own state
     // file, so it must not drive a per-reload snapshot — and further
     // floored to `DETACH_PRUNE_MIN_INTERVAL` so a snapshot-cheap backend
     // aside, a busy zellij tree doesn't pay `list-panes` on every
     // debounced reload. The tab cache is never floored: if it needs the
     // snapshot this pass, the prune rides along on the same data.
     let need_tab_cache = !app.unresolved_local_tab_windows().is_empty();
-    let detach_prune = app.window_bindings.has_remote()
-        && (need_tab_cache || detach_prune_due(*last_detach_prune, Instant::now()));
+    let detach_prune = (need_tab_cache || detach_prune_due(*last_detach_prune, Instant::now()))
+        && app.has_pooled_windows();
     if need_tab_cache || detach_prune {
         *last_detach_prune = Some(Instant::now());
         start_terminal_snapshot(app);
@@ -2728,13 +2802,19 @@ fn next_wakeup(
     settle_reload_at: Option<Instant>,
     logo_recompose_at: Option<Instant>,
 ) -> Duration {
+    // Completed directory validation queues the launch here. Poll once for
+    // buffered user input, then act immediately if there is none.
+    if !app.pending_actions.is_empty() || app.launches.has_activation() {
+        return Duration::ZERO;
+    }
     // Tick fast for cat motion and launch handoffs. A worker's reply must not
     // add a full configured poll interval before starting the attach window.
-    let mut poll_timeout = if app.cat_walking() || !app.launches.is_empty() {
-        event_poll.min(Duration::from_millis(30))
-    } else {
-        event_poll
-    };
+    let mut poll_timeout =
+        if app.cat_walking() || !app.launches.is_empty() || !app.operations.is_empty() {
+            event_poll.min(Duration::from_millis(30))
+        } else {
+            event_poll
+        };
     // Never sleep past an armed settle deadline, or the post-action reload
     // would land up to a poll interval late (100ms by default) on top of the
     // settle itself. A zero timeout just makes `poll` a non-blocking check.
@@ -2918,14 +2998,13 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
         // which is exactly when this fires. A dashboard sitting in a background
         // tab pays nothing. `focused` starts true and stays true on a terminal
         // without focus reporting, so the gate can only ever *remove* work from
-        // a terminal that told us we aren't being watched. `has_remote()` still
-        // keeps a purely local dashboard from snapshotting for this at all.
-        if app.focused
-            && app.window_bindings.has_remote()
-            && detach_prune_due(last_detach_prune, Instant::now())
-        {
+        // a terminal that told us we aren't being watched. Check for pooled
+        // windows once per interval; direct launcher windows need no snapshot.
+        if app.focused && detach_prune_due(last_detach_prune, Instant::now()) {
             last_detach_prune = Some(Instant::now());
-            start_terminal_snapshot(&mut app);
+            if app.has_pooled_windows() {
+                start_terminal_snapshot(&mut app);
+            }
         }
 
         needs_redraw |= refresh_preview(&mut app, &mut last_detach_prune, preview_debounce).await;
@@ -2977,18 +3056,7 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
         }
 
         let poll_timeout = next_wakeup(&app, event_poll, settle_reload_at, logo_recompose_at);
-        // Prefer buffered input over a deferred Enter, so moving away while
-        // a launch completes can still cancel its focus request.
-        let poll_timeout = if app.operations.is_empty() {
-            poll_timeout
-        } else {
-            poll_timeout.min(Duration::from_millis(30))
-        };
-        let has_event = event::poll(if app.launches.has_activation() {
-            Duration::ZERO
-        } else {
-            poll_timeout
-        })?;
+        let has_event = event::poll(poll_timeout)?;
         if has_event || app.launches.has_activation() || !app.pending_actions.is_empty() {
             let maybe_action = if has_event {
                 let evt = event::read()?;
@@ -3221,9 +3289,19 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
                         // Enter re-attaches). closing the window would also trip the
                         // reload's `prune_detached_sessions`, but doing it here makes
                         // the UI update without waiting for the snapshot.
-                        app.retire_window_binding(&host, &token);
-                        start_close(&mut app, window_id);
-                        app.set_status("Detached (session still running)".to_string(), false);
+                        let operation = format!("close:{window_id}");
+                        if app.operations.has_capacity() || app.operations.contains(&operation) {
+                            app.retire_window_binding(&host, &token);
+                        }
+                        app.start_operation(
+                            operation,
+                            format!("Detaching session window {window_id}"),
+                            Some("Detached (session still running)".to_string()),
+                            super::operations::within(async move {
+                                terminal::get().close_window(&window_id).await
+                            }),
+                            |_, ()| {},
+                        );
                         // Re-render the now window-less row and rewrite the
                         // bindings file with the dropped entry.
                         arm_settle_reload(&mut settle_reload_at);
@@ -3593,6 +3671,7 @@ mod tests {
                     },
                     errors: Vec::new(),
                     cached: cache_capable,
+                    tower_codex: false,
                 })
                 .unwrap();
             let preview = tokio::time::timeout(Duration::from_secs(10), inboxes.resume_rx.recv())
@@ -3624,6 +3703,7 @@ mod tests {
                         candidates: fresh,
                         errors: Vec::new(),
                         cached: false,
+                        tower_codex: false,
                     })
                     .unwrap();
                 let refreshed =
@@ -3916,6 +3996,7 @@ mod tests {
                 window: Some(WindowId::from(42)),
                 tab: None,
             },
+            "attempt",
         );
         assert_eq!(app.failed_launch_focus_queue, [WindowId::from(42)]);
         let previous = app
@@ -4269,6 +4350,21 @@ mod tests {
         // Even a long poll interval wakes for the fade, then the error is idle.
         assert!(
             next_wakeup(&app, Duration::from_secs(60), None, None) <= Duration::from_millis(180)
+        );
+    }
+
+    #[test]
+    fn a_validated_directory_can_launch_without_waiting_for_more_input() {
+        let mut app = App::new();
+        app.pending_actions.push_back(Action::NewSessionSplit {
+            agent: AgentKind::Codex,
+            host: HostId::local(),
+            cwd: "/project".into(),
+            worktree: None,
+        });
+        assert_eq!(
+            next_wakeup(&app, Duration::from_secs(1), None, None),
+            Duration::ZERO
         );
     }
 

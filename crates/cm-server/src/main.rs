@@ -10,6 +10,7 @@ mod pty_pool;
 mod server;
 #[cfg(feature = "pty-pool")]
 mod server_pool;
+mod tower_resume;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

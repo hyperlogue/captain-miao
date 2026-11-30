@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::agent::AgentKind;
 use crate::backend::{LaunchPlan, RemoteBackend};
-use crate::state::{DetachReport, HostId, LauncherState};
+use crate::state::{HostId, LauncherState};
 use crate::terminal::{SpawnCommand, SpawnResult, SpawnSpec, SpawnTarget};
 
 use super::FlagKey;
@@ -28,7 +28,7 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// and background new-session launches. Later preference changes cannot move
 /// an already requested session to another layout or directory.
 pub(super) struct WindowLaunch {
-    pub local_token: String,
+    pub local_token: Arc<str>,
     pub host: HostId,
     pub cwd: String,
     pub home: String,
@@ -48,7 +48,7 @@ impl WindowLaunch {
     ) -> (String, SpawnSpec) {
         let (token, cwd, command) = match plan {
             LaunchPlan::SpawnLocal { mut argv } => {
-                argv.extend(["--launch-id".into(), self.local_token.clone()]);
+                argv.extend(["--launch-id".into(), self.local_token.to_string()]);
                 let command = if let Some(wrapper) = config
                     .local_wrapper
                     .as_deref()
@@ -71,7 +71,7 @@ impl WindowLaunch {
                     SpawnCommand::Exec(argv)
                 };
                 (
-                    self.local_token.clone(),
+                    self.local_token.to_string(),
                     cm_core::paths::expand_home(&self.cwd, &self.home),
                     command,
                 )
@@ -86,6 +86,7 @@ impl WindowLaunch {
                     exe.as_deref(),
                     &self.host.0,
                     &session_name,
+                    &self.local_token,
                 );
                 (session_name, self.home.clone(), SpawnCommand::Exec(argv))
             }
@@ -149,10 +150,10 @@ pub(super) struct Pending {
     /// Creation time for the same newest-first ordering as a fresh idle row.
     pub created_at: u64,
     token: Option<String>,
+    connection_epoch: Option<u64>,
     phase: Phase,
     selected: bool,
     activate: bool,
-    reports: Vec<DetachReport>,
 }
 
 impl Pending {
@@ -165,24 +166,43 @@ impl Pending {
     }
 }
 
+/// Which backend accepted this reservation, and how long it may still confirm.
+pub(super) struct UnconfirmedLaunch {
+    owner: std::sync::Weak<RemoteBackend>,
+    epoch: u64,
+    pub expires: Instant,
+}
+
+impl UnconfirmedLaunch {
+    /// A pool reservation is valid only on the connection that issued it.
+    pub fn connected_owner<'a>(
+        &self,
+        backend: Option<&'a crate::backend::Backend>,
+        now: Instant,
+    ) -> Option<&'a RemoteBackend> {
+        let backend = backend?;
+        let crate::backend::Backend::Remote(remote) = backend else {
+            return None;
+        };
+        (now < self.expires
+            && backend.conn_state().is_connected()
+            && self.owner.ptr_eq(&Arc::downgrade(remote))
+            && remote.reconnect_epoch() == self.epoch)
+            .then_some(remote)
+    }
+}
+
 pub(super) struct Finished {
-    pub launch_id: String,
+    pub launch_id: Arc<str>,
     pub host: HostId,
     pub token: Option<String>,
     pub result: anyhow::Result<SpawnResult>,
-    pub reports: Vec<DetachReport>,
 }
 
 #[derive(Default)]
 pub(super) struct Progress {
     pub finished: Vec<Finished>,
     pub changed: bool,
-}
-
-pub(super) enum Report {
-    Deferred,
-    Closed,
-    Other,
 }
 
 #[derive(Default)]
@@ -200,13 +220,13 @@ impl Launches {
     ) {
         self.clear_selection();
         self.pending.push(Pending {
+            connection_epoch: request.owner.as_ref().map(|owner| owner.reconnect_epoch()),
             request,
             created_at: LauncherState::now(),
             token: None,
             phase: Phase::Opening(work(open)),
             selected: true,
             activate: false,
-            reports: Vec::new(),
         });
     }
 
@@ -255,7 +275,6 @@ impl Launches {
                 host: pending.request.window.host.clone(),
                 token: pending.token.clone(),
                 result,
-                reports: std::mem::take(&mut pending.reports),
             });
         }
         self.pending.retain(|p| !matches!(p.phase, Phase::Failed));
@@ -329,7 +348,7 @@ impl Launches {
     pub fn get(&self, id: &str) -> Option<&Pending> {
         self.pending
             .iter()
-            .find(|p| p.request.window.local_token == id)
+            .find(|p| p.request.window.local_token.as_ref() == id)
     }
 
     fn select(&mut self, id: &str) {
@@ -337,7 +356,7 @@ impl Launches {
         if let Some(pending) = self
             .pending
             .iter_mut()
-            .find(|p| p.request.window.local_token == id)
+            .find(|p| p.request.window.local_token.as_ref() == id)
         {
             pending.selected = true;
         }
@@ -360,25 +379,28 @@ impl Launches {
         self.activation.is_some()
     }
 
-    /// A window can exit before its spawn command reports the id. Keep that
-    /// report until the caller can bind the window and apply normal close policy.
-    pub fn defer_report(&mut self, report: &DetachReport) -> Report {
-        let Some(pending) = self.pending.iter_mut().find(|p| {
-            p.request.window.host.0 == report.host
-                && p.token.as_deref() == Some(report.token.as_str())
-        }) else {
-            return Report::Other;
+    /// The bound window closed before its host row confirmed the launch.
+    pub fn close_attempt(
+        &mut self,
+        host: &HostId,
+        token: &str,
+        attach_id: &str,
+    ) -> Option<UnconfirmedLaunch> {
+        let i = self.pending.iter().position(|p| {
+            p.request.window.local_token.as_ref() == attach_id
+                && &p.request.window.host == host
+                && p.token.as_deref() == Some(token)
+                && matches!(p.phase, Phase::Waiting(_))
+        })?;
+        let pending = self.pending.remove(i);
+        let Phase::Waiting(since) = pending.phase else {
+            unreachable!()
         };
-        if matches!(pending.phase, Phase::Spawning(_)) {
-            pending.reports.push(report.clone());
-            Report::Deferred
-        } else {
-            self.pending.retain(|p| {
-                p.request.window.host.0 != report.host
-                    || p.token.as_deref() != Some(report.token.as_str())
-            });
-            Report::Closed
-        }
+        Some(UnconfirmedLaunch {
+            owner: Arc::downgrade(pending.request.owner.as_ref()?),
+            epoch: pending.connection_epoch?,
+            expires: since + CONFIRM_TIMEOUT,
+        })
     }
 
     /// Workers that can still create windows or return their binding.
@@ -436,7 +458,7 @@ impl super::App {
                     p.created_at,
                     None,
                 ),
-                TableRow::Launch(p.request.window.local_token.clone()),
+                TableRow::Launch(p.request.window.local_token.to_string()),
             )
         }));
         rows.sort_by_key(|(key, _)| *key);
@@ -446,7 +468,7 @@ impl super::App {
     pub(super) fn selected_table_row(&self) -> Option<TableRow> {
         self.launches
             .selected()
-            .map(|p| TableRow::Launch(p.request.window.local_token.clone()))
+            .map(|p| TableRow::Launch(p.request.window.local_token.to_string()))
             .or_else(|| self.table_state.selected().map(TableRow::Session))
     }
 
@@ -691,7 +713,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn early_attach_exit_is_retained_until_window_binding_can_be_recorded() {
+    async fn only_the_bound_attempt_closes_a_waiting_placeholder() {
         let mut launches = Launches::default();
         launches.start(request("remote", "L1"), async { Ok(plan("pool-a")) });
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -716,17 +738,14 @@ mod tests {
         })
         .await
         .unwrap();
-        let report = DetachReport {
-            host: "remote".into(),
-            token: "pool-a".into(),
-            status: Some(255),
-            held_secs: Some(0),
-        };
-        assert!(matches!(launches.defer_report(&report), Report::Deferred));
+        launches.close_attempt(&HostId("remote".into()), "pool-a", "L1");
+        assert!(!launches.is_empty());
         gate.notify_one();
         let finished = finish(&mut launches).await;
-        assert_eq!(finished[0].reports, vec![report.clone()]);
-        assert!(matches!(launches.defer_report(&report), Report::Closed));
+        assert_eq!(finished[0].launch_id.as_ref(), "L1");
+        launches.close_attempt(&HostId("remote".into()), "pool-a", "older-wrapper");
+        assert!(!launches.is_empty());
+        launches.close_attempt(&HostId("remote".into()), "pool-a", "L1");
         assert!(launches.visible(&[]).is_empty());
     }
 
@@ -823,7 +842,7 @@ mod tests {
             &argv[argv.len() - 3..],
             ["remote-client", "attach", "pool-a"]
         );
-        assert!(argv.iter().any(|arg| arg.contains("trap 'r 129' HUP")));
+        assert!(argv.iter().any(|arg| arg.contains("trap 'stop 129' HUP")));
 
         let (token, spec) = launch.prepare(LaunchPlan::SpawnLocal {
             argv: vec![

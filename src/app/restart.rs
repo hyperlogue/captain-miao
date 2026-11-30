@@ -8,7 +8,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-pub(super) type Opened = (Job, Result<(String, crate::terminal::SpawnResult), String>);
+pub(super) type Opened = (
+    Job,
+    Result<(String, crate::terminal::SpawnResult, std::sync::Arc<str>), String>,
+);
 
 #[derive(Clone)]
 pub(super) struct Job {
@@ -316,6 +319,7 @@ mod tests {
                 id: crate::terminal::WindowId::from(7),
                 pid: None,
                 binding_token: Some("old-pool".into()),
+                attach_id: Some("old-window".into()),
             });
             restarts.finish(job, outcome.clone());
             let result = restarts.try_recv().unwrap();

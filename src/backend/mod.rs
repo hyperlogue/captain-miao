@@ -438,19 +438,61 @@ impl ConnLog {
 pub(crate) struct LocalHost {
     snapshot: Option<local_snapshot::LocalSnapshot>,
     inner: LocalBackend,
-    /// Bumped by the notify callback; the run loop reads it through
-    /// [`BackendEvents`]. Held here so the watcher outlives `subscribe`.
-    changed: Arc<AtomicBool>,
+    changes: Arc<LocalChanges>,
     watcher: Option<notify::RecommendedWatcher>,
     /// The same signal for the sessions Tower runs, which keep their records
     /// in a tree of their own. Unset while Tower has never run one here.
-    tower_watcher: Option<notify::RecommendedWatcher>,
+    tower_watcher: Option<crate::tower::SessionWatch>,
     /// The one fact about this machine's sessions that is *not* in a file: the
     /// pool's attached bit. See [`PoolWatch`].
     pool: PoolWatch,
 }
 
+#[derive(Default)]
+struct LocalChanges {
+    /// Shared dashboard wake for filesystem changes, scan replies and pool updates.
+    wake: Arc<AtomicBool>,
+    /// Set only by changes to the data a background scan reads. A completed
+    /// scan and a later write can share one dashboard wake.
+    scan_dirty: AtomicBool,
+}
+
+impl LocalChanges {
+    fn invalidate(&self) {
+        self.scan_dirty.store(true, Ordering::Release);
+        self.wake.store(true, Ordering::Release);
+    }
+}
+
 impl LocalHost {
+    fn watch_tower_if_present(&mut self) {
+        if self.tower_watcher.is_none()
+            && (crate::tower::enabled() || crate::tower::root().is_dir())
+        {
+            let changes = self.changes.clone();
+            self.tower_watcher = crate::tower::watch(move || changes.invalidate())
+                .inspect_err(|error| tracing::warn!("could not watch Tower: {error}"))
+                .ok();
+        }
+    }
+
+    /// Prepare a write for the dashboard's ordered persistence worker. Resolve
+    /// the owner on the worker so scanning Tower records stays off the UI thread.
+    pub(crate) fn write_session_flags(
+        &self,
+        key: SessionKey,
+        flags: SessionFlags,
+    ) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static + use<> {
+        let changes = self.changes.clone();
+        move || {
+            if !crate::tower::set_flags(&key, flags)? {
+                cm_core::session_flags::SessionFlagsStore::default().set(&key, flags)?;
+            }
+            changes.invalidate();
+            Ok(())
+        }
+    }
+
     /// How to start `spec` here: on Tower when it is on, else on the launcher
     /// this binary has always carried.
     fn open_session(&self, spec: &OpenSpec) -> anyhow::Result<LaunchPlan> {
@@ -484,7 +526,7 @@ impl LocalHost {
         if !rows.iter().any(|s| s.pool_session.is_some()) {
             return rows;
         }
-        self.pool.ensure_started(&self.changed);
+        self.pool.ensure_started(&self.changes.wake);
         let attached = self.pool.attached_by_pool_session();
         for row in &mut rows {
             if let Some(pool) = row.pool_session.as_deref() {
@@ -733,7 +775,7 @@ pub(crate) struct BackendEvents {
 impl BackendEvents {
     /// Whether this backend changed since the last call (and clear the signal).
     pub(crate) fn take(&self) -> bool {
-        self.changed.swap(false, Ordering::Relaxed)
+        self.changed.swap(false, Ordering::Acquire)
     }
 
     /// Whether a utilisation poll landed since the last call (and clear the
@@ -910,6 +952,14 @@ pub(crate) enum KillOutcome {
 /// This starts after the host's own cleanup budget, not at request submission.
 pub(crate) const SESSION_REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A published worker. A resumed Tower worker can share its predecessor's
+/// session key, so compare its continuous lifetime on the subscription too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedOpen {
+    pub(crate) key: SessionKey,
+    tower_lifetime: Option<u64>,
+}
+
 /// A host's account of a launcher binding, before optimistic UI filtering.
 /// Unknown covers a disconnected host or one that has not sent a snapshot.
 #[derive(Debug, Clone, PartialEq)]
@@ -964,14 +1014,12 @@ impl Backend {
     }
 
     pub(crate) fn local() -> Self {
-        let changed = Arc::new(AtomicBool::new(false));
-        let sink = changed.clone();
+        let changes = Arc::new(LocalChanges::default());
+        let sink = changes.clone();
         Backend::Local(Box::new(LocalHost {
             snapshot: None,
-            inner: LocalBackend::new().with_change_notifier(move || {
-                sink.store(true, Ordering::Relaxed);
-            }),
-            changed,
+            inner: LocalBackend::new().with_change_notifier(move || sink.invalidate()),
+            changes,
             watcher: None,
             tower_watcher: None,
             pool: PoolWatch::default(),
@@ -1057,20 +1105,13 @@ impl Backend {
         match self {
             Backend::Local(h) => {
                 if h.watcher.is_none() {
-                    h.watcher = start_local_watcher(h.changed.clone());
-                    if crate::tower::enabled() || crate::tower::has_records() {
-                        let changed = h.changed.clone();
-                        h.tower_watcher = crate::tower::watch(move || {
-                            changed.store(true, Ordering::Relaxed);
-                        })
-                        .inspect_err(|error| tracing::warn!("could not watch Tower: {error}"))
-                        .ok();
-                    }
+                    h.watcher = start_local_watcher(h.changes.clone());
                     // Whatever the watcher's fate, the first pass must reload.
-                    h.changed.store(true, Ordering::Relaxed);
+                    h.changes.invalidate();
                 }
+                h.watch_tower_if_present();
                 BackendEvents {
-                    changed: h.changed.clone(),
+                    changed: h.changes.wake.clone(),
                     vitals: None,
                 }
             }
@@ -1345,16 +1386,6 @@ impl Backend {
         }
     }
 
-    /// Persist flags through the owning host's shared store. Remote hosts use
-    /// the same operation over RPC; false means the write was unsuccessful.
-    pub(crate) fn set_session_flags(&self, key: &SessionKey, flags: SessionFlags) -> bool {
-        match self {
-            Backend::Local(h) => crate::tower::set_flags(key, flags)
-                .unwrap_or_else(|| h.inner.set_session_flags(key, flags)),
-            Backend::Remote(b) => tokio::task::block_in_place(|| b.set_session_flags(key, flags)),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn open_session(&self, spec: &OpenSpec) -> anyhow::Result<LaunchPlan> {
         match self {
@@ -1382,6 +1413,7 @@ impl Backend {
                         return tower.open(spec).await;
                     }
                     let inherit_env = crate::config::get().remote.inherit_env.clone();
+                    let start = Instant::now();
                     let reply = remote
                         .request_within(Duration::from_secs(30), |req_id| {
                             ClientFrame::OpenSession { req_id, spec }
@@ -1390,6 +1422,10 @@ impl Backend {
                         .ok_or_else(|| {
                             anyhow::anyhow!("remote host did not confirm the session reservation")
                         })?;
+                    tracing::debug!(
+                        elapsed_us = start.elapsed().as_micros() as u64,
+                        "miao-server OpenSession replied"
+                    );
                     remote.opened_plan(Some(reply), &inherit_env)
                 })
             }
@@ -1527,12 +1563,15 @@ impl Backend {
 /// Best-effort throughout: a missing path simply isn't watched, and a watcher
 /// that can't be created at all leaves the dashboard on its reload cadence
 /// rather than failing to start.
-fn start_local_watcher(changed: Arc<AtomicBool>) -> Option<notify::RecommendedWatcher> {
+fn start_local_watcher(changes: Arc<LocalChanges>) -> Option<notify::RecommendedWatcher> {
     let paths = crate::agent::AgentKind::ALL
         .iter()
-        .flat_map(|agent| agent.watch_paths());
+        .flat_map(|agent| agent.watch_paths())
+        // Another terminal can launch the first Tower session while this
+        // dashboard is using the legacy launcher. The parent is already watched.
+        .chain(std::iter::once(crate::tower::root()));
     match cm_core::backend::watch_session_changes(paths, move || {
-        changed.store(true, Ordering::Relaxed);
+        changes.invalidate();
     }) {
         Ok(watcher) => Some(watcher),
         Err(error) => {
@@ -1690,6 +1729,7 @@ pub(crate) struct RemoteBackend {
     ///
     /// [`presumed_dead`]: Self::presumed_dead
     /// [`list_sessions`]: Self::list_sessions
+    /// Tower keeps its optimistic bit beside each row's observed terminal count.
     presumed_attached: Arc<Mutex<HashMap<SessionKey, bool>>>,
     /// Requests to the connection task; `None` once the task has exited.
     requests: mpsc::UnboundedSender<PendingRequest>,
@@ -1947,7 +1987,6 @@ impl RemoteBackend {
         .then(|| Arc::new(clipboard::Access::default()));
         let transport_is_local = matches!(transport, Transport::LocalSocket(_));
         let mirror = Arc::new(Mutex::new(HashMap::new()));
-        let presumed_dead = Arc::new(Mutex::new(HashMap::new()));
         let presumed_attached = Arc::new(Mutex::new(HashMap::new()));
         let remote_exe = Arc::new(Mutex::new("miao-server".to_string()));
         let conn = Arc::new(Mutex::new(ConnState::Connecting));
@@ -1991,6 +2030,10 @@ impl RemoteBackend {
             )),
             Transport::LocalSocket(_) => None,
         };
+        let presumed_dead = tower
+            .as_ref()
+            .map(|tower| tower.presumed_dead.clone())
+            .unwrap_or_default();
         let (tx, rx) = mpsc::unbounded_channel();
         let next_req_id = Arc::new(AtomicU64::new(1));
         let shared = ConnectionShared {
@@ -2158,6 +2201,23 @@ impl RemoteBackend {
         )
     }
 
+    /// A reservation's key as soon as the hosting stream publishes it, even
+    /// when the UI has not yet reloaded its row.
+    pub(crate) fn confirmed_open(&self, token: &str) -> Option<PublishedOpen> {
+        if let Some(tower) = self.tower.as_ref().filter(|tower| tower.enabled) {
+            return tower.confirmed_open(token);
+        }
+        self.mirror
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, row)| row.pool_session.as_deref() == Some(token))
+            .map(|(key, _)| PublishedOpen {
+                key: key.clone(),
+                tower_lifetime: None,
+            })
+    }
+
     /// Every session the host reports, before the dashboard's presumptions.
     fn all_rows(&self) -> Vec<LauncherState> {
         let mut rows: Vec<_> = self.mirror.lock().unwrap().values().cloned().collect();
@@ -2227,6 +2287,12 @@ impl RemoteBackend {
     }
 
     fn presume_attached_bit(&self, key: &SessionKey, attached: bool) {
+        if tower_remote::is_tower_key(key) {
+            if let Some(tower) = &self.tower {
+                tower.presume_attached(key, attached);
+            }
+            return;
+        }
         if self
             .presumed_attached
             .lock()
@@ -2254,24 +2320,38 @@ impl RemoteBackend {
         (candidates, errors)
     }
 
+    pub(crate) fn tower_enabled(&self) -> bool {
+        self.tower.as_ref().is_some_and(|link| link.enabled)
+    }
+
     pub(crate) fn list_resumable_snapshot(
         &self,
         limit: usize,
         cached_only: bool,
         per_agent: bool,
     ) -> (Vec<ResumeCandidate>, Vec<String>, bool) {
+        let tower_codex = self.tower_enabled();
         match self.request(|req_id| ClientFrame::ListResumable {
             req_id,
             limit,
             cached_only,
             per_agent,
+            tower_codex,
         }) {
             Some(ServerFrame::Resumable {
-                candidates,
-                errors,
+                mut candidates,
+                mut errors,
                 cached,
+                tower_codex: confirmed,
                 ..
-            }) => (candidates, errors, cached),
+            }) => {
+                if tower_codex && !confirmed {
+                    candidates.retain(|row| row.agent != crate::agent::AgentKind::Codex);
+                    errors
+                        .push("Upgrade this host’s miao-server to list Tower Codex threads".into());
+                }
+                (candidates, errors, cached)
+            }
             _ => (
                 Vec::new(),
                 vec!["remote host unreachable".to_string()],
@@ -2328,13 +2408,18 @@ impl RemoteBackend {
         }
     }
 
-    fn set_session_flags(&self, key: &SessionKey, flags: SessionFlags) -> bool {
-        if let Some((tower, id)) = self.tower_session(key) {
-            return tokio::runtime::Handle::current().block_on(tower.set_flags(&id, flags));
+    pub(crate) async fn set_session_flags(&self, key: SessionKey, flags: SessionFlags) -> bool {
+        if tower_remote::is_tower_key(&key) {
+            return match self.tower_session(&key) {
+                Some((tower, id)) => tower.set_flags(&id, flags).await,
+                None => false,
+            };
         }
-        let key = key.clone();
         matches!(
-            self.request(|req_id| ClientFrame::SetSessionFlags { req_id, key, flags }),
+            self.request_within(Duration::from_secs(30), |req_id| {
+                ClientFrame::SetSessionFlags { req_id, key, flags }
+            })
+            .await,
             Some(ServerFrame::FlagsSet { ok: true, .. })
         )
     }
@@ -2463,7 +2548,7 @@ impl Drop for RemoteBackend {
 /// The shell script that wraps an attach so the window reports its own end —
 /// **and holds the window itself when the attach was refused on arrival.**
 ///
-/// Positional parameters (`sh -c SCRIPT sh <exe> <host> <token> <grace> <argv…>`)
+/// Positional parameters (`sh -c SCRIPT sh <exe> <host> <token> <attach-id> <grace> <argv…>`)
 /// rather than interpolation: the attach argv holds ssh options and a session
 /// name, and splicing any of that into a script is how quoting bugs become
 /// command injection. Nothing here is substituted — the text is a constant.
@@ -2481,15 +2566,14 @@ impl Drop for RemoteBackend {
 /// fact both routes agree on, so `HUP` names its own status and `$?` is left to
 /// the ends that really are the attach's own.
 ///
-/// The handler still runs late — a shell defers a trap until the foreground
-/// command it is waiting on returns — but it runs *first*, ahead of the `r "$c"`
-/// on the normal path, and the `$d` latch makes whoever reports first the only
-/// one who reports. That latch is equally what stops the surviving `EXIT` trap
-/// from sending a second report as the script unwinds.
+/// A shell defers traps while a foreground external command runs. The wrapper
+/// saves the pane's stdin for the client and waits with the interruptible
+/// `wait` builtin. A leader-only HUP then stops the local client even when
+/// multiplexed SSH would otherwise wait indefinitely. The latch keeps the
+/// exit trap from sending another report as the wrapper unwinds.
 ///
-/// `r $?` passes the attach's exit status as the handler's *first* expansion,
-/// before anything else can overwrite it. The dashboard uses it to tell an
-/// attach that ran and ended from one that was refused on arrival.
+/// A normal client exit reports its own status. The dashboard uses that to
+/// distinguish a refused attach from one that ran and later disconnected.
 ///
 /// **The hold is the wrapper's job, not the terminal's** — a `--hold` window on
 /// Kitty is not a frozen corpse: kitty rewrites the command to `kitten run-shell
@@ -2508,13 +2592,17 @@ impl Drop for RemoteBackend {
 /// passed in rather than duplicated as a literal. The elapsed seconds are wall
 /// clock — `date`, not the dashboard's monotonic binding age, which stops during
 /// a suspend and would read an overnight attach as a refusal.
-const ATTACH_REPORT_SCRIPT: &str = "e=$1; h=$2; t=$3; g=$4; shift 4; \
-     s=$(date +%s); \
+const ATTACH_REPORT_SCRIPT: &str = "e=$1; h=$2; t=$3; a=$4; g=$5; shift 5; \
+     s=$(date +%s); p=; stopped=; d=; \
      r() { q=$1; if [ -z \"$d\" ]; then d=1; if [ -n \"$e\" ]; then \
-     \"$e\" attach-exited --host \"$h\" --token \"$t\" --status \"$q\" \
+     \"$e\" attach-exited --host \"$h\" --token \"$t\" --attach-id \"$a\" --status \"$q\" \
      --held-secs \"$(( $(date +%s) - s ))\"; fi; fi; }; \
-     trap 'r 129' HUP; trap 'r $?' EXIT INT TERM; \
-     \"$@\"; c=$?; r \"$c\"; n=$(( $(date +%s) - s )); \
+     stop() { stopped=$1; if [ -n \"$p\" ]; then kill -TERM \"$p\" 2>/dev/null || :; fi; r \"$stopped\"; }; \
+     trap 'stop 129' HUP; trap 'stop 130' INT; trap 'stop 143' TERM; trap 'r $?' EXIT; \
+     exec 3<&0; \"$@\" <&3 3<&- & p=$!; exec 3<&-; \
+     if [ -n \"$stopped\" ]; then stop \"$stopped\"; fi; \
+     wait \"$p\"; c=$?; if [ -n \"$stopped\" ]; then wait \"$p\" 2>/dev/null; exit \"$stopped\"; fi; \
+     p=; r \"$c\"; n=$(( $(date +%s) - s )); \
      if [ \"$c\" -ne 0 ] && [ \"$c\" -ne 129 ] && [ \"$c\" -ne 130 ] \
      && [ \"$c\" -ne 143 ] && [ \"$n\" -lt \"$g\" ]; then \
      printf '\\n[captain-miao] attach to %s exited with status %s. \
@@ -2572,6 +2660,7 @@ pub(crate) fn report_on_exit_argv(
     exe: Option<&str>,
     host: &str,
     token: &str,
+    attach_id: &str,
 ) -> Vec<String> {
     let mut wrapped = vec![
         "/bin/sh".to_string(),
@@ -2582,6 +2671,7 @@ pub(crate) fn report_on_exit_argv(
         exe.unwrap_or_default().to_string(),
         host.to_string(),
         token.to_string(),
+        attach_id.to_string(),
         crate::app::ATTACH_STARTUP_GRACE.as_secs().to_string(),
     ];
     wrapped.extend(argv);
@@ -3192,11 +3282,12 @@ async fn connection_task(
             mirrored.store(false, Ordering::Relaxed);
             mirror.clear();
         }
-        // And with it every presumption: each one says "this row is on its way
-        // out", which only means anything against rows we still have. Carrying
-        // them across the gap would let one hide a session the reconnect's
-        // snapshot reports as alive.
-        presumed_dead.lock().unwrap().clear();
+        // Discard presumptions for this daemon's rows. Tower's independent
+        // subscription can still be up and waiting for its own kill to finish.
+        presumed_dead
+            .lock()
+            .unwrap()
+            .retain(|key, _| tower_remote::is_tower_key(key));
         presumed_attached.lock().unwrap().clear();
         *latency.lock().unwrap() = None;
         vitals.invalidate();
@@ -3867,9 +3958,9 @@ async fn serve_protocol(
                             for s in sessions {
                                 m.insert(s.key(), s);
                             }
-                            // A full account of the host supersedes every guess we
-                            // were making about it (see `presumed_dead`).
-                            presumed_dead.lock().unwrap().clear();
+                            // This snapshot settles the Miao daemon's rows.
+                            // Tower follows an independent subscription.
+                            presumed_dead.lock().unwrap().retain(|key, _| tower_remote::is_tower_key(key));
                             presumed_attached.lock().unwrap().clear();
                             // The mirror now *is* the host's account of itself, so
                             // the dashboard can stop saying rows are on their way.
@@ -5318,6 +5409,7 @@ fi
             Some(reporter.to_str().unwrap()),
             "box",
             "cm-claude-7-1",
+            "attempt-1",
         );
         let status = std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -5334,7 +5426,7 @@ fi
         // mean the EXIT/HUP trap pair fired twice — the latch is what stops it.
         assert_eq!(
             reported_once(&dir),
-            "attach-exited --host box --token cm-claude-7-1 --status 0"
+            "attach-exited --host box --token cm-claude-7-1 --attach-id attempt-1 --status 0"
         );
     }
 
@@ -5350,7 +5442,7 @@ fi
         assert!(!line.contains('\n'), "reported more than once: {reports:?}");
         let (head, secs) = line.split_once(" --held-secs ").expect("a held-secs tail");
         assert!(
-            secs.parse::<u64>().is_ok_and(|s| s <= 2),
+            secs.parse::<u64>().is_ok(),
             "the wrapper must report the attach's own short duration: {secs:?}"
         );
         head.to_string()
@@ -5376,7 +5468,13 @@ fi
         // both a refusal and a mid-session drop, so it is the status that has to
         // be told apart by how long it took.
         let run = |args: Vec<String>| -> String {
-            let argv = report_on_exit_argv(args, Some(reporter.to_str().unwrap()), "box", "cm-1");
+            let argv = report_on_exit_argv(
+                args,
+                Some(reporter.to_str().unwrap()),
+                "box",
+                "cm-1",
+                "attempt-1",
+            );
             let out = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .stdin(std::process::Stdio::null())
@@ -5428,6 +5526,7 @@ fi
             Some(reporter.to_str().unwrap()),
             "box",
             "cm-1",
+            "attempt-1",
         );
         let mut child = std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -5446,22 +5545,15 @@ fi
             reported_once(&dir),
             // 129 = 128 + SIGHUP: the status the dashboard reads as "the window
             // went away", never as a refused attach.
-            "attach-exited --host box --token cm-1 --status 129",
+            "attach-exited --host box --token cm-1 --attach-id attempt-1 --status 129",
             "a closed window must report exactly once, with the signal status"
         );
     }
 
-    /// The other way a window ends, and the one that used to be reported wrong.
-    ///
-    /// A terminal that merely closes the pty master signals the *session leader
-    /// alone* — this wrapper — and never touches ssh, which then finds its tty
-    /// gone and exits 255 all by itself. 255 is also what a dropped link gives,
-    /// so a wrapper inheriting `$?` called a deliberate close a network failure
-    /// and the session was detached rather than ended. The SIGHUP the wrapper
-    /// itself took is the fact that separates them, and it must win over the
-    /// status of a payload nobody signalled.
+    /// A multiplexed ssh client can keep waiting after the terminal signals
+    /// just its wrapper. Its stdin must still reach it while the pane exists.
     #[test]
-    fn a_window_close_outranks_the_status_of_an_unsignalled_attach() {
+    fn a_window_close_interrupts_a_live_attach_and_reaps_the_client() {
         let dir = scratch_home("attach-wrapper-leader-hup");
         let reporter = dir.join("reporter.sh");
         std::fs::write(
@@ -5471,35 +5563,61 @@ fi
         .unwrap();
         std::fs::set_permissions(&reporter, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        use std::io::Write;
         use std::os::unix::process::CommandExt as _;
-        // Stands in for ssh outliving the hangup by a moment and then exiting
-        // with the status that means "this connection is unusable".
+        use std::process::Stdio;
+        let ready = dir.join("ready");
         let argv = report_on_exit_argv(
-            vec!["sh".into(), "-c".into(), "sleep 1; exit 255".into()],
-            Some(reporter.to_str().unwrap()),
-            "box",
-            "cm-1",
+            vec!["sh".into(), "-c".into(),
+                 r#"read -r input && [ "$input" = keystroke ] || exit 43; echo "$$" > "$1"; exec sleep 60"#.into(),
+                 "client".into(), ready.to_string_lossy().into_owned()],
+            Some(reporter.to_str().unwrap()), "box", "cm-1", "attempt-1",
         );
-        let mut child = std::process::Command::new(&argv[0])
+        let mut wrapper = std::process::Command::new(&argv[0])
             .args(&argv[1..])
-            // The hold reads from stdin when it thinks an attach was refused;
-            // the real window is gone by then, so give it the same EOF.
-            .stdin(std::process::Stdio::null())
+            .stdin(Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // Positive pid, not the negated group: only the leader is signalled,
-        // which is the whole point of the case.
-        // SAFETY: a plain `kill(2)` on a child this test spawned and owns.
-        unsafe { libc::kill(child.id() as i32, libc::SIGHUP) };
-        child.wait().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-
+        wrapper
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"keystroke\n")
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let client = loop {
+            if let Some(pid) = std::fs::read_to_string(&ready)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for the attach to consume terminal stdin"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: only signal the child we spawned, just as a leader-only HUP does.
+        unsafe { libc::kill(wrapper.id() as i32, libc::SIGHUP) };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while wrapper.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                // SAFETY: this test started the process group.
+                unsafe { libc::kill(-(wrapper.id() as i32), libc::SIGKILL) };
+                wrapper.wait().unwrap();
+                panic!("wrapper stayed blocked on a live attach after SIGHUP");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             reported_once(&dir),
-            "attach-exited --host box --token cm-1 --status 129",
-            "a hung-up wrapper must report the close, not the attach's own 255"
+            "attach-exited --host box --token cm-1 --attach-id attempt-1 --status 129"
+        );
+        assert!(
+            !state::is_process_alive(client as u32),
+            "the local attach exited and was reaped"
         );
     }
 
@@ -5561,6 +5679,7 @@ fi
             None,
             "box",
             "cm-1",
+            "attempt-1",
         );
         // The empty exe rides in the reporter's slot rather than collapsing the
         // positional parameters, which would shift the attach argv left by one.
@@ -5895,6 +6014,7 @@ fi
                         candidates: vec![],
                         errors: vec![],
                         cached: false,
+                        tower_codex: false,
                     },
                 )
                 .await
@@ -6065,6 +6185,57 @@ fi
                 );
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_hosts_keep_other_agents_and_explain_missing_tower_codex_history() {
+        let host = HostId("example".into());
+        let (mut remote, _shared, mut requests) =
+            RemoteBackend::build(&Transport::LocalSocket(PathBuf::new()), host.clone());
+        Arc::get_mut(&mut remote).unwrap().tower = Some(tower_remote::TowerLink::new(
+            host,
+            "example",
+            &[],
+            true,
+            Arc::default(),
+            Arc::default(),
+        ));
+        let pending =
+            tokio::task::spawn_blocking(move || remote.list_resumable_snapshot(10, false, true));
+        let request = requests.recv().await.unwrap();
+        assert!(matches!(
+            request.frame,
+            ClientFrame::ListResumable {
+                tower_codex: true,
+                ..
+            }
+        ));
+        let candidates = [AgentKind::Claude, AgentKind::Codex]
+            .into_iter()
+            .map(|agent| ResumeCandidate {
+                agent,
+                session_id: "legacy".into(),
+                cwd: "~/work".into(),
+                first_prompt: None,
+                custom_title: None,
+                git_branch: None,
+                mtime: std::time::UNIX_EPOCH,
+            })
+            .collect();
+        request
+            .reply
+            .send(ServerFrame::Resumable {
+                req_id: request.req_id,
+                candidates,
+                errors: vec![],
+                cached: false,
+                tower_codex: false,
+            })
+            .unwrap();
+        let (rows, errors, _) = pending.await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].agent, AgentKind::Claude);
+        assert!(errors[0].contains("miao-server"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

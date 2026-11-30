@@ -269,6 +269,12 @@ still serves the rest of the host (resume list, directory picker, vitals, VCS),
 and its sessions show `↻`. A remote Tower session's window runs
 `tower-cli attach`.
 
+Codex sessions on a Tower daemon always use **app-server**, including resumes
+and forks. The hosts panel shows **app-server (Tower)**. The resume picker uses
+the host's Tower endpoint, configured in `$XDG_CONFIG_HOME/tower/config.toml`
+(default `~/.config/tower/config.toml`). Direct-local Tower uses Miao's
+**Codex connection** and **Codex endpoint** settings.
+
 Trying Tower changes nothing about sessions already running: they are only
 marked, never stopped or restarted unless you ask. Unset the variable to return
 to the built-in launcher and `miao-server`. Those sessions are then unmarked and
