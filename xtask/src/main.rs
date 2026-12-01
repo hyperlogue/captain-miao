@@ -541,15 +541,15 @@ fn pick_payloads<'a>(
 
 /// Build Tower for every target, once each.
 fn obtain_towers(ws: &Workspace, targets: &BTreeSet<&str>) -> Result<Vec<server::Payload>> {
-    let source = server::tower_source(&ws.root).map_err(|e| anyhow!("{e}"))?;
+    let source = server::tower_source(&ws.root, &ws.target_dir.join("cm-tower-build"))
+        .map_err(|e| anyhow!("{e}"))?;
     let host = server::host_triple().map_err(|e| anyhow!("{e}"))?;
     let tools = server::Tools::detect();
-    let dir = ws.target_dir.join("cm-tower-build");
     let mut out = Vec::new();
     for target in targets {
-        println!("▶ tower for {target} (from {})", source.display());
-        let payload = server::build_tower(&source, &dir, target, &host, &tools)
-            .map_err(|e| anyhow!("{e}"))?;
+        println!("▶ tower for {target} (from {})", source.root.display());
+        let payload =
+            server::build_tower(&source, target, &host, &tools).map_err(|e| anyhow!("{e}"))?;
         report(&payload);
         out.push(payload);
     }

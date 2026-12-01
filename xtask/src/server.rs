@@ -466,21 +466,27 @@ const TOWER_SQLITE_TRIM: &str = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PAREN
 /// Cross-build Tower for `target` from `source`, the checkout of the Tower
 /// revision the dashboard links, and pack [`TOWER_BINARIES`] together.
 ///
-/// Built with a distribution-only profile and Tower's lockfile, into `build_dir`,
+/// Built with a distribution-only profile and Tower's lockfile,
 /// with the same strategy choice as a server: zigbuild pins the glibc floor.
 pub fn build_tower(
-    source: &Path,
-    build_dir: &Path,
+    source: &TowerSource,
     target: &str,
     host: &str,
     tools: &Tools,
 ) -> Result<Payload, String> {
     let strategy = choose_strategy(target, host, tools)?;
-    let (program, args) = tower_build_argv(strategy, source, build_dir, target);
+    let build_dir = &source.build_dir;
+    let (program, args) = tower_build_argv(strategy, source, target);
     let mut env = cross_build_env(target, host);
+    // Keep intermediate rlibs in the same namespace even when Cargo's
+    // build.build-dir is configured independently of --target-dir.
+    env.push((
+        "CARGO_BUILD_BUILD_DIR".into(),
+        build_dir.display().to_string(),
+    ));
     env.push(("LIBSQLITE3_FLAGS".into(), TOWER_SQLITE_TRIM.into()));
     println!("  {} {}", program, args.join(" "));
-    run(source, &program, &args, &env)?;
+    run(&source.root, &program, &args, &env)?;
 
     let mut binaries = Vec::new();
     for binary in TOWER_BINARIES {
@@ -519,8 +525,7 @@ pub fn build_tower(
 
 fn tower_build_argv(
     strategy: Strategy,
-    source: &Path,
-    build_dir: &Path,
+    source: &TowerSource,
     target: &str,
 ) -> (String, Vec<String>) {
     let (program, verb, triple) = match strategy {
@@ -549,6 +554,7 @@ fn tower_build_argv(
         // depends on an unrelated crate named `tower`, which makes `-p` ambiguous.
         "--manifest-path",
         &source
+            .root
             .join("crates")
             .join(TOWER_PKG)
             .join("Cargo.toml")
@@ -557,7 +563,7 @@ fn tower_build_argv(
         "--target",
         &triple,
         "--target-dir",
-        &build_dir.display().to_string(),
+        &source.build_dir.display().to_string(),
     ]
     .iter()
     .map(|s| s.to_string())
@@ -583,7 +589,7 @@ fn tower_tar(binaries: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, String> {
 /// The root of the Tower checkout the dashboard at `root` depends on, from
 /// `cargo metadata`: the workspace holding its `tower-launcher` package. So a
 /// bundled Tower is always the revision `Cargo.lock` pins for the library.
-pub fn tower_source(root: &Path) -> Result<PathBuf, String> {
+pub fn tower_source(root: &Path, cache_root: &Path) -> Result<TowerSource, String> {
     let out = Command::new(cargo())
         .args([
             "metadata",
@@ -601,30 +607,51 @@ pub fn tower_source(root: &Path) -> Result<PathBuf, String> {
     }
     let metadata: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("reading `cargo metadata`: {e}"))?;
-    let manifest = metadata["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|package| package["name"] == "tower-launcher")
-        .and_then(|package| package["manifest_path"].as_str())
-        .ok_or("the dashboard does not depend on tower-launcher")?;
-    // `<root>/crates/tower-launcher/Cargo.toml`
-    let source = Path::new(manifest)
-        .ancestors()
-        .nth(3)
-        .ok_or_else(|| format!("unexpected tower-launcher manifest {manifest}"))?;
-    if !source
-        .join("crates")
-        .join(TOWER_PKG)
-        .join("Cargo.toml")
-        .is_file()
-    {
-        return Err(format!(
-            "{} holds no `{TOWER_PKG}` package to build",
-            source.display()
-        ));
+    TowerSource::from_metadata(&metadata, cache_root)
+}
+
+pub struct TowerSource {
+    pub root: PathBuf,
+    build_dir: PathBuf,
+}
+
+impl TowerSource {
+    fn from_metadata(metadata: &serde_json::Value, cache_root: &Path) -> Result<Self, String> {
+        let package = metadata["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|package| package["name"] == "tower-launcher")
+            .ok_or("the dashboard does not depend on tower-launcher")?;
+        let manifest = package["manifest_path"]
+            .as_str()
+            .ok_or("tower-launcher metadata has no manifest path")?;
+        // `<root>/crates/tower-launcher/Cargo.toml`
+        let root = Path::new(manifest)
+            .ancestors()
+            .nth(3)
+            .ok_or_else(|| format!("unexpected tower-launcher manifest {manifest}"))?;
+        if !root
+            .join("crates")
+            .join(TOWER_PKG)
+            .join("Cargo.toml")
+            .is_file()
+        {
+            return Err(format!(
+                "{} holds no `{TOWER_PKG}` package to build",
+                root.display()
+            ));
+        }
+        // Cargo fingerprints nested workspace crates relative to their root.
+        // Key the build directory by the full git source ID (including the
+        // resolved commit) so another checkout's rlibs cannot look fresh.
+        // Path overrides have no source ID, so use their manifest path.
+        let identity = package["source"].as_str().unwrap_or(manifest);
+        Ok(Self {
+            root: root.to_path_buf(),
+            build_dir: cache_root.join(hex(&Sha256::digest(identity.as_bytes()))),
+        })
     }
-    Ok(source.to_path_buf())
 }
 
 /// Pack a server binary the caller already has.
@@ -978,14 +1005,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tower_builds_reuse_artifacts_only_for_the_same_pin() {
+        let fixture = std::env::temp_dir().join(format!("cm-tower-pins-{}", std::process::id()));
+        let cache = fixture.join("cm-tower-build");
+        let target_dir = |checkout: &str, revision: &str| {
+            let root = fixture.join(checkout);
+            let package = root.join("crates/tower");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("Cargo.toml"), "").unwrap();
+            let metadata = serde_json::json!({"packages": [{
+                "name": "tower-launcher",
+                "version": "0.1.0",
+                "source": format!("git+https://example.org/tower?branch=main#{revision}"),
+                "manifest_path": root.join("crates/tower-launcher/Cargo.toml")
+            }]});
+            let source = TowerSource::from_metadata(&metadata, &cache).unwrap();
+            let (_, args) = tower_build_argv(Strategy::Zigbuild, &source, OTHER);
+            let flag = args.iter().position(|arg| arg == "--target-dir").unwrap();
+            PathBuf::from(&args[flag + 1])
+        };
+
+        // Cargo's checkout suffix can be abbreviated. Even matching prefixes
+        // and identical crate versions must keep the two sets of rlibs apart.
+        let first = "abcdeff000000000000000000000000000000001";
+        let second = "abcdeff000000000000000000000000000000002";
+        let old = target_dir("first", first);
+        let new = target_dir("second", second);
+        assert_ne!(old, new);
+        assert_ne!(new, cache, "keep pre-fix artifacts outside the new build");
+        assert_eq!(old, target_dir("second", first));
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
     fn tower_profile_preserves_speed_and_unwinding_for_every_strategy() {
+        let source = TowerSource {
+            root: "/source".into(),
+            build_dir: "/build".into(),
+        };
         for strategy in [Strategy::Native, Strategy::Zigbuild, Strategy::Cross] {
-            let (_, args) = tower_build_argv(
-                strategy,
-                Path::new("/source"),
-                Path::new("/build"),
-                "x86_64-unknown-linux-gnu",
-            );
+            let (_, args) = tower_build_argv(strategy, &source, "x86_64-unknown-linux-gnu");
             let profile = args.windows(2).find(|pair| pair[0] == "--profile").unwrap();
             assert_eq!(profile[1], TOWER_PROFILE);
             for setting in [
