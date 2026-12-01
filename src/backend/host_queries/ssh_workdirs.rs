@@ -108,12 +108,7 @@ fn completions(stdout: &[u8]) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        ffi::OsStr,
-        fs,
-        os::unix::{ffi::OsStrExt, fs::symlink},
-        path::Path,
-    };
+    use std::{fs, os::unix::fs::symlink, path::Path};
 
     async fn shell(home: &Path, operation: &str, input: &str) -> Vec<u8> {
         let mut command = Command::new("/bin/sh");
@@ -138,7 +133,6 @@ mod tests {
         symlink(home.join("missing"), home.join("broken")).unwrap();
         fs::write(home.join("file"), []).unwrap();
         fs::create_dir(home.join(".system config")).unwrap();
-        fs::create_dir(home.join(OsStr::from_bytes(b"invalid-\xff"))).unwrap();
         fs::create_dir(home.join("bad\nname")).unwrap();
 
         for (input, expected) in [
@@ -185,6 +179,12 @@ mod tests {
             completions(&shell(Path::new("/"), "complete", &outside_prefix).await).unwrap(),
             [format!("~{}/target/", outside.display())]
         );
+    }
+
+    #[test]
+    fn completions_skip_non_utf8_names_in_ssh_replies() {
+        let reply = b"dirs\0~/first/\0~/invalid-\xff/\0~/last/\0";
+        assert_eq!(completions(reply).unwrap(), ["~/first/", "~/last/"]);
     }
 
     #[test]
