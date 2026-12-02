@@ -104,7 +104,7 @@
         commonArgs = {
           inherit src;
           strictDeps = true;
-          nativeCheckInputs = [pkgs.nodejs];
+          nativeCheckInputs = [pkgs.nodejs_26];
         };
 
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;

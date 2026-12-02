@@ -26,8 +26,8 @@ in
       # Fetch and update the repository's image, video and audio assets.
       git-lfs
 
-      # Execute the generated agent forwarders against a controlled hook host.
-      nodejs
+      # Run agent forwarders and release tests on the publishing workflow's LTS.
+      nodejs_26
 
       # Run release staging and parse the workflow in isolated publication tests.
       jq
