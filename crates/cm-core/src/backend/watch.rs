@@ -63,6 +63,10 @@ fn watch_changes(
 }
 
 fn changes_sessions(root: &Path, extra: &[(PathBuf, bool)], event: &Event) -> bool {
+    // A rescan can name an ancestor of several watches after events were lost.
+    if event.need_rescan() {
+        return true;
+    }
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
     }
@@ -82,7 +86,7 @@ fn changes_sessions(root: &Path, extra: &[(PathBuf, bool)], event: &Event) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{AccessKind, ModifyKind, RenameMode};
+    use notify::event::{AccessKind, Flag, ModifyKind, RenameMode};
 
     #[test]
     fn title_watch_survives_a_missing_and_recreated_wal() {
@@ -158,5 +162,12 @@ mod tests {
             event.kind = EventKind::Access(AccessKind::Read);
             assert!(!changes_sessions(root, &extra, &event));
         }
+        let ancestor = Event::new(EventKind::Other).add_path(PathBuf::from("/agent"));
+        assert!(!changes_sessions(root, &extra, &ancestor));
+        assert!(changes_sessions(
+            root,
+            &extra,
+            &ancestor.set_flag(Flag::Rescan)
+        ));
     }
 }

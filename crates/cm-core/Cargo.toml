@@ -40,7 +40,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
 dirs = "7"
 libc = "0.2"
-notify = "8"
+notify = "9"
 toml = "1.1"
 toml_edit = "0.25"
 tempfile = "3"

@@ -1271,11 +1271,8 @@ mod tests {
     /// `AgentKind::transcript_poll_interval`) must report appends made
     /// through a fd the writer holds open — which the event-driven FSEvents
     /// watch cannot do — **including a second append landing within the same
-    /// wall-clock second as the first**. The same-second case is what
-    /// disqualified notify's `PollWatcher` (it compares mtime truncated to
-    /// whole seconds and nothing else, so it misses it — a `turn_aborted`
-    /// written sub-second after the previous rollout line would stick the row
-    /// at Active forever) and is why `start_stat_poll` compares the size too.
+    /// wall-clock second as the first**. Missing the follow-up append can hide
+    /// a `turn_aborted` record and leave the row Active.
     #[test]
     fn stat_poll_sees_held_fd_appends() {
         use std::io::Write;

@@ -308,8 +308,9 @@ fn watch_database(
     let wal = PathBuf::from(wal);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if let Ok(event) = event
-            && !matches!(event.kind, notify::EventKind::Access(_))
-            && event.paths.iter().any(|p| p == &target || p == &wal)
+            && (event.need_rescan()
+                || (!matches!(event.kind, notify::EventKind::Access(_))
+                    && event.paths.iter().any(|p| p == &target || p == &wal)))
         {
             // Bounded even while busy; ignore shared memory and other sessions.
             let _ = events.try_send(());

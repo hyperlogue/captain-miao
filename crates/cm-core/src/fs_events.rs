@@ -89,6 +89,7 @@ fn watch_path(path: &Path, signal: mpsc::Sender<()>) -> notify::Result<notify::R
     let real_target = canonical.join(path.strip_prefix(directory).unwrap_or(path));
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         let changed = match result {
+            Ok(event) if event.need_rescan() => true,
             // On Linux, our own stat/read/open must not wake us again.
             Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => false,
             Ok(event) => {

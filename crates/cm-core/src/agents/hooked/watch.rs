@@ -49,14 +49,9 @@ impl Drop for StatPoll {
 /// metadata immediately). The first stat is a silent baseline: what's already
 /// on disk is covered by the creation wake the gate fires, not by this task.
 ///
-/// Hand-rolled rather than notify's `PollWatcher` deliberately: that watcher
-/// compares mtime **truncated to whole seconds** and nothing else (size only
-/// enters via the opt-in whole-file content hash), so the second of two
-/// appends landing within one wall-clock second never fires — and a rollout
-/// is exactly that write pattern (e.g. a `turn_aborted` written sub-second
-/// after the previous line would be missed forever, sticking the row at
-/// Active). Comparing the full-precision mtime *and* the size catches every
-/// append to an append-only file. Pinned by `stat_poll_sees_held_fd_appends`.
+/// Comparing both size and full-precision mtime detects successive appends
+/// even when a filesystem gives them the same timestamp. See
+/// `stat_poll_sees_held_fd_appends`.
 pub(super) fn start_stat_poll(
     path: PathBuf,
     tx: tokio::sync::mpsc::UnboundedSender<()>,
@@ -111,36 +106,27 @@ pub(super) fn start_file_watcher(
     tx: tokio::sync::mpsc::UnboundedSender<()>,
 ) -> notify::Result<notify::RecommendedWatcher> {
     let target = path.to_path_buf();
-    // The path we register and the path the backend reports back are not always
-    // the same string: macOS FSEvents resolves symlinks (and `/var` → `/private/var`)
-    // before reporting, while Linux inotify echoes the path as registered. An
-    // agent can report a transcript through any symlinked config/session tree;
-    // on macOS the event then arrives under the real path and a raw-string
-    // filter silently freezes the transcript fold. Accept either spelling.
+    // Agents can report a transcript through a symlinked session directory.
+    // Accept both the registered path and its canonical spelling.
     let real = canonical_watch_target(path).filter(|p| *p != target);
-    // MOVE_SELF on a file-inode watch often arrives with an empty `paths`
-    // vec. Dropping those is how a Grok `/rename` (atomic replace) silently
-    // killed the watch. Only a *file* watch may treat empty paths as ours —
-    // the parent fallback shares the watch with siblings (Grok's
-    // `updates.jsonl` is the long-held-fd stream we refuse to follow).
+    // A pathless change on a direct file watch can signal atomic replacement.
+    // The parent fallback also covers siblings, including Grok's updates.jsonl.
     let file_present = path.is_file();
     let handler = move |res: notify::Result<notify::Event>| {
-        let Ok(event) = res else { return };
-        // Drop Access events (open/close/read). On Linux notify uses inotify
-        // with a mask that includes IN_OPEN, and `scan_transcript_signals`
-        // opens the transcript on every wakeup — without this filter, our own
-        // open fires our own watch and the loop spins at 100% CPU.
-        if matches!(event.kind, notify::EventKind::Access(_)) {
-            return;
-        }
-        // When we fall back to watching the parent directory (because the file
-        // doesn't exist yet), events will fire for sibling transcripts too —
-        // filter to just our file.
-        let ours = event
-            .paths
-            .iter()
-            .any(|p| p == &target || Some(p) == real.as_ref());
-        if ours || (file_present && event.paths.is_empty()) {
+        let changed = match res {
+            // A rescan covers the transcript even when the event names an ancestor.
+            Ok(event) if event.need_rescan() => true,
+            // Ignore access events so reading the transcript cannot wake us.
+            Ok(event) if !matches!(event.kind, notify::EventKind::Access(_)) => {
+                (file_present && event.paths.is_empty())
+                    || event
+                        .paths
+                        .iter()
+                        .any(|p| p == &target || Some(p) == real.as_ref())
+            }
+            _ => false,
+        };
+        if changed {
             let _ = tx.send(());
         }
     };
@@ -159,11 +145,8 @@ pub(super) fn start_file_watcher(
     Ok(w)
 }
 
-/// The real path a watch event will carry for `path`, for comparison against the
-/// path we registered. Resolves symlinks in the file itself when it exists, and
-/// otherwise in its parent (the parent-directory fallback watches a file that
-/// hasn't been created yet, but its directory is already real). `None` when
-/// neither resolves — there is then nothing to match beyond the raw path.
+/// Canonical spelling of the watched path. If the file is missing, resolve
+/// its parent and append the filename so the parent watch can see its creation.
 fn canonical_watch_target(path: &Path) -> Option<PathBuf> {
     if let Ok(p) = std::fs::canonicalize(path) {
         return Some(p);
@@ -177,10 +160,8 @@ fn canonical_watch_target(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// A transcript reached through a symlinked directory must resolve to the
-    /// real path, because that is the spelling macOS FSEvents reports and the
-    /// watch filter compares against. Covers both the file-exists case and the
-    /// parent-directory fallback (file not created yet).
+    /// Resolve transcripts in a symlinked directory both before and after the
+    /// file exists so the watch filter can compare either spelling.
     #[test]
     fn canonical_watch_target_resolves_symlinked_dirs() {
         let base = std::env::temp_dir().join(format!("cm-watch-target-{}", std::process::id()));

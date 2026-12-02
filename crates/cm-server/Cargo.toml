@@ -27,7 +27,7 @@ anyhow = "1"
 # `color` off, `suggestions` on — see the root Cargo.toml for the reasoning.
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
 tracing = "0.1"
-notify = "8"
+notify = "9"
 libc = "0.2"
 
 libshpool = { version = "0.11", optional = true }
