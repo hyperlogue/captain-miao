@@ -5357,7 +5357,8 @@ fn the_cursor_follows_a_session_across_an_attach_detach_resort() {
     away.host = host.clone();
     away.pool_session = Some("cm-away".into());
     away.window_id = None;
-    let here = session(2, "/home/test/here", SessionStatus::Idle);
+    let mut here = session(2, "/home/test/here", SessionStatus::Idle);
+    here.updated_at -= 60; // older, so the attached pooled row sorts first
     d.set_sessions(vec![away, here]);
     d.app.record_window_binding(
         host.clone(),
@@ -5763,6 +5764,51 @@ fn failed_to_start_floats_to_attention_rank() {
     assert_eq!(d.selected(), Some(0));
     let action = d.press(KeyCode::Enter);
     assert!(matches!(action, Some(Action::FocusWindow(w)) if w == WindowId::from(300)));
+}
+
+#[test]
+fn equal_timestamps_tie_break_on_host_then_pid() {
+    let mut d = TestDashboard::new(120, 15);
+    let row = |pid, host: &str| {
+        let mut s = session(pid, "/home/test/a", SessionStatus::Idle);
+        if host != "local" {
+            s.host = crate::state::HostId(host.into());
+        }
+        s
+    };
+    let expected = vec![
+        ("local".to_string(), 2),
+        ("local".to_string(), 5),
+        ("alpha".to_string(), 1),
+        ("alpha".to_string(), 9),
+        ("beta".to_string(), 3),
+    ];
+    // Two arrival orders must rank identically.
+    for arrival in [
+        vec![
+            row(9, "alpha"),
+            row(5, "local"),
+            row(3, "beta"),
+            row(2, "local"),
+            row(1, "alpha"),
+        ],
+        vec![
+            row(1, "alpha"),
+            row(3, "beta"),
+            row(2, "local"),
+            row(9, "alpha"),
+            row(5, "local"),
+        ],
+    ] {
+        d.set_sessions(arrival);
+        let order: Vec<_> = d
+            .app
+            .visible_sessions()
+            .iter()
+            .map(|s| (s.host.0.clone(), s.launcher_pid))
+            .collect();
+        assert_eq!(order, expected);
+    }
 }
 
 #[test]

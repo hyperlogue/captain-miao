@@ -3574,14 +3574,22 @@ impl App {
             })
             .map(|(i, _)| i)
             .collect();
+        // Rows with equal rank and timestamp break the tie on row identity:
+        // local before remote, then host name, then launcher pid. Arrival order
+        // is no tie-breaker — snapshot and remote rows come out of maps, so it
+        // can shuffle between refreshes and make equal rows swap places.
         indices.sort_by_cached_key(|&i| {
             let s = &self.sessions[i];
-            session_sort_key(
-                &s.status,
-                self.flags_of(&flag_key(s)),
-                self.is_detached_row(s),
-                s.updated_at,
-                s.active_since,
+            (
+                session_sort_key(
+                    &s.status,
+                    self.flags_of(&flag_key(s)),
+                    self.is_detached_row(s),
+                    s.updated_at,
+                    s.active_since,
+                ),
+                !s.host.is_local(),
+                flag_key(s),
             )
         });
         indices
