@@ -11,7 +11,7 @@ use super::confirm::{Body, Confirmation, Content};
 use super::format::truncate_str;
 use super::notifications::Level;
 use super::{Action, App, ConfirmAction, InputMode};
-use crate::backend::vcs::Prepared;
+use crate::backend::vcs::{Plan, Prepared};
 use crate::config;
 use crate::state::HostId;
 
@@ -38,6 +38,7 @@ impl App {
                 let review = PushReview {
                     destination: p.destination(),
                     checkout: format!("{}: {}", push.host.0, push.cwd),
+                    total: p.outgoing_commits().len() as u64,
                     commits: p.outgoing_commits().to_vec(),
                 };
                 Confirmation::question(
@@ -47,6 +48,25 @@ impl App {
                     ConfirmAction::Run(Action::VcsRun(push)),
                 )
             }
+            Prepared::Tower(Plan {
+                outgoing: Some(outgoing),
+                destination,
+                ..
+            }) => {
+                let review = PushReview {
+                    destination: destination.clone(),
+                    checkout: format!("{}: {}", push.host.0, push.cwd),
+                    total: outgoing.total,
+                    commits: outgoing.commits.clone(),
+                };
+                Confirmation::question(
+                    "Confirm push",
+                    review,
+                    "push",
+                    ConfirmAction::Run(Action::VcsRun(push)),
+                )
+            }
+            // A Tower too old to list commits names only the target.
             Prepared::Tower(p) => {
                 let review = format!(
                     "Push {} to {}?\n{}: {}\nCommit {}",
@@ -81,6 +101,8 @@ impl App {
 struct PushReview {
     destination: String,
     checkout: String,
+    /// Every commit the push sends; `commits` may list only the newest.
+    total: u64,
     commits: Vec<cm_core::vcs::VcsCommit>,
 }
 
@@ -113,7 +135,7 @@ impl Content for PushReview {
         let accent = Style::default().fg(ui.title_fg).bold();
         let attention = Style::default().fg(ui.attention_fg).bold();
         let message = Style::default().bold();
-        let count = self.commits.len();
+        let count = self.total;
         let noun = if count == 1 { "commit" } else { "commits" };
         let prompt = format!("Push {count} {noun} to ");
         let destination = single_line(
@@ -159,6 +181,11 @@ impl Content for PushReview {
                     Span::styled(single_line(&commit.subject, message_width), message),
                 ]));
             }
+        }
+        let unlisted = self.total.saturating_sub(self.commits.len() as u64);
+        if unlisted > 0 {
+            let more = format!("… {unlisted} older not listed");
+            lines.push(Line::styled(single_line(&more, content_width), muted));
         }
         Body {
             pinned,

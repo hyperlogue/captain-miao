@@ -1,7 +1,7 @@
 //! A Tower checkout is resolved by the host, including when the session cwd
 //! is a subdirectory or a symlink. Only Tower's prepared plan ID can execute it.
 use super::super::tower_remote::TowerLink;
-use cm_core::vcs::{VcsOutcome, VcsSnapshot};
+use cm_core::vcs::{VcsCommit, VcsOutcome, VcsSnapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_protocol::Checkout;
@@ -19,6 +19,29 @@ pub(crate) struct Plan {
     pub(crate) branch: String,
     pub(crate) destination: String,
     pub(crate) target: String,
+    /// What the push sends, when the host's Tower lists it.
+    pub(crate) outgoing: Option<Outgoing>,
+}
+
+#[cfg(test)]
+impl Plan {
+    pub(crate) fn for_test(outgoing: Option<Outgoing>) -> Self {
+        Self {
+            id: "plan".into(),
+            operation: "push".into(),
+            branch: "main".into(),
+            destination: "example:repo (main)".into(),
+            target: "ab12".into(),
+            outgoing,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Outgoing {
+    /// Newest first; Tower may list fewer than `total`.
+    pub(crate) commits: Vec<VcsCommit>,
+    pub(crate) total: u64,
 }
 
 async fn resolve(link: &TowerLink, cwd: &str) -> anyhow::Result<Checkout> {
@@ -89,6 +112,33 @@ struct Review {
     branch: Option<String>,
     remote: Option<String>,
     target: Option<String>,
+    #[serde(default)]
+    commits: Vec<ReviewCommit>,
+    commit_count: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ReviewCommit {
+    time: String,
+    author: String,
+    subject: String,
+}
+
+/// Tower reports strict ISO 8601 (`%cI`); the review renders Git's `%ci`.
+/// Anything else passes through verbatim.
+fn git_time(iso: &str) -> String {
+    let b = iso.as_bytes();
+    if iso.len() == 25 && iso.is_ascii() && b[10] == b'T' && b[22] == b':' {
+        format!(
+            "{} {} {}{}",
+            &iso[..10],
+            &iso[11..19],
+            &iso[19..22],
+            &iso[23..]
+        )
+    } else {
+        iso.to_string()
+    }
 }
 
 pub(super) async fn prepare(
@@ -123,6 +173,19 @@ pub(super) async fn prepare(
         operation: op.operation,
         branch: c.branch.unwrap_or_else(|| "HEAD".into()),
         destination,
+        outgoing: op.review.commit_count.map(|total| Outgoing {
+            total,
+            commits: op
+                .review
+                .commits
+                .into_iter()
+                .map(|c| VcsCommit {
+                    time: git_time(&c.time),
+                    author: c.author,
+                    subject: c.subject,
+                })
+                .collect(),
+        }),
         target: op
             .review
             .target
@@ -159,5 +222,21 @@ pub(super) async fn execute(
             "Tower reports operation {} is {state}; verify the outcome before retrying",
             plan.id
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn git_time_converts_strict_iso_and_keeps_anything_else() {
+        assert_eq!(
+            super::git_time("2026-12-03T10:04:05+08:00"),
+            "2026-12-03 10:04:05 +0800"
+        );
+        assert_eq!(
+            super::git_time("1969-12-31T20:00:00-04:00"),
+            "1969-12-31 20:00:00 -0400"
+        );
+        assert_eq!(super::git_time("yesterday"), "yesterday");
     }
 }

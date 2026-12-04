@@ -4,7 +4,9 @@ use super::*;
 
 mod tower;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-pub(crate) use tower::Prepared;
+#[cfg(test)]
+pub(crate) use tower::Outgoing;
+pub(crate) use tower::{Plan, Prepared};
 
 // A session channel makes sshd create its agent socket. Keeping stdin open
 // holds that socket for exactly one RPC, including network Git preparation.

@@ -10957,6 +10957,39 @@ fn vcs_confirmation_renders_metadata_truncates_and_scrolls() {
 }
 
 #[test]
+fn tower_push_review_lists_commits_and_counts_unlisted_ones() {
+    use crate::backend::vcs::{Outgoing, Plan, Prepared};
+    let commit = |subject: &str| cm_core::vcs::VcsCommit {
+        time: "2025-03-05 14:15:16 -0400".into(),
+        author: "Example Author".into(),
+        subject: subject.into(),
+    };
+    let mut d = TestDashboard::new(100, 30);
+    d.app
+        .vcs_pushes
+        .push_back(super::vcs_confirm::PushConfirmation {
+            host: crate::state::HostId::local(),
+            cwd: "/work/repo".into(),
+            plan: Prepared::Tower(Plan::for_test(Some(Outgoing {
+                commits: vec![commit("Newest change"), commit("Older change")],
+                total: 5,
+            }))),
+        });
+    assert!(d.app.show_vcs_confirmation());
+    let rendered = d.render();
+    for text in [
+        "5 commits",
+        "example:repo (main)",
+        "Example Author",
+        "Newest change",
+        "Older change",
+        "… 3 older not listed",
+    ] {
+        assert!(rendered.contains(text), "missing {text}:\n{rendered}");
+    }
+}
+
+#[test]
 fn vcs_confirmation_packs_authors_across_the_whole_table() {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     for longest in ["Li", "日本語の長い名前 Author"] {

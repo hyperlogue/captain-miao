@@ -372,6 +372,15 @@ fn finish_vcs_command(app: &mut App, host: HostId, cwd: String, ok: bool, messag
     }
 }
 
+/// Up to date with the remote: run without a review. A Tower that does not
+/// list commits always gets one.
+fn nothing_to_push(plan: &Prepared<cm_core::vcs::PreparedVcsPush>) -> bool {
+    match plan {
+        Prepared::Legacy(p) => p.outgoing_commits().is_empty(),
+        Prepared::Tower(p) => p.outgoing.as_ref().is_some_and(|o| o.total == 0),
+    }
+}
+
 fn apply_vcs(app: &mut App, tx: &tokio::sync::mpsc::UnboundedSender<VcsMsg>, msg: VcsMsg) {
     match msg {
         VcsMsg::PushPrepared { host, cwd, result } => {
@@ -381,8 +390,7 @@ fn apply_vcs(app: &mut App, tx: &tokio::sync::mpsc::UnboundedSender<VcsMsg>, msg
                 return;
             };
             match result {
-                Ok(plan) if !matches!(&plan, Prepared::Legacy(p) if p.outgoing_commits().is_empty()) =>
-                {
+                Ok(plan) if !nothing_to_push(&plan) => {
                     app.update_notification(
                         id,
                         Level::Info,
@@ -3613,6 +3621,32 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_listed_empty_push_skips_the_review() {
+        use crate::backend::vcs::{Outgoing, Plan};
+        let tower = |total: Option<u64>| {
+            Prepared::Tower(Plan::for_test(total.map(|total| Outgoing {
+                commits: Vec::new(),
+                total,
+            })))
+        };
+        assert!(super::nothing_to_push(&tower(Some(0))));
+        assert!(!super::nothing_to_push(&tower(Some(2))));
+        assert!(!super::nothing_to_push(&tower(None)));
+        let legacy = |n| {
+            let commits = (0..n)
+                .map(|_| cm_core::vcs::VcsCommit {
+                    time: String::new(),
+                    author: String::new(),
+                    subject: String::new(),
+                })
+                .collect();
+            Prepared::Legacy(Box::new(cm_core::vcs::PreparedVcsPush::for_test(commits)))
+        };
+        assert!(super::nothing_to_push(&legacy(0)));
+        assert!(!super::nothing_to_push(&legacy(1)));
+    }
+
     use super::*;
 
     #[test]

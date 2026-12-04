@@ -1874,7 +1874,8 @@ mod tests {
             "dirty":true,"conflicts":false,"locked":false,"prunable":false,"available":true,
             "tracking_ref":"origin/main","ahead":2,"behind":0,"observed_at":1,"revision":1});
         let plan = json!({"plan_id":"reviewed-id","checkout_id":"checkout_1","operation":"push","state":"prepared",
-            "review":{"remote":"example:repo","branch":"refs/heads/main","target":"ab12"}});
+            "review":{"remote":"example:repo","branch":"refs/heads/main","target":"ab12","commit_count":3,
+                "commits":[{"oid":"ab12","time":"2026-12-03T10:04:05+08:00","author":"A","subject":"Newest"}]}});
         let mut done = plan.clone();
         done["state"] = json!("completed");
         tower.replies.lock().unwrap().extend([
@@ -1912,6 +1913,16 @@ mod tests {
             panic!("legacy plan")
         };
         assert_eq!(p.target, "ab12");
+        let outgoing = p.outgoing.as_ref().unwrap();
+        assert_eq!(outgoing.total, 3);
+        assert_eq!(
+            outgoing.commits,
+            [cm_core::vcs::VcsCommit {
+                time: "2026-12-03 10:04:05 +0800".into(),
+                author: "A".into(),
+                subject: "Newest".into(),
+            }]
+        );
         assert_eq!(tower.calls("vcs.execute"), 0);
         assert_eq!(
             remote.execute_tower_vcs(timeout, p).await.unwrap(),
