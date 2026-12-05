@@ -3,7 +3,7 @@ members = ["crates/cm-core", "crates/cm-server", "crates/cm-client", "xtask"]
 exclude = ["vendor/libshpool"]
 
 [workspace.dependencies]
-tower-agents = { git = "https://github.com/hyperlogue/tower", rev = "68d2d321f3b26d13d0d2f2de12c8301ffbab3d64" }
+tower-agents = { git = "https://github.com/hyperlogue/tower", rev = "bbe84291a34a645c3b695a2ff3e2c9327cbb6a8a" }
 tar = { version = "0.4", default-features = false }
 
 [patch.crates-io]
@@ -50,13 +50,13 @@ tar.workspace = true
 cm-core = { path = "crates/cm-core" }
 # Tower runs local sessions when `CAPTAIN_MIAO_TOWER` is set (src/tower.rs).
 # Pin all Tower crates together with the binaries embedded by xtask.
-tower-launcher = { git = "https://github.com/hyperlogue/tower", rev = "68d2d321f3b26d13d0d2f2de12c8301ffbab3d64" }
-tower-clipboard = { git = "https://github.com/hyperlogue/tower", rev = "68d2d321f3b26d13d0d2f2de12c8301ffbab3d64" }
-tower-terminal = { git = "https://github.com/hyperlogue/tower", rev = "68d2d321f3b26d13d0d2f2de12c8301ffbab3d64" }
+tower-launcher = { git = "https://github.com/hyperlogue/tower", rev = "bbe84291a34a645c3b695a2ff3e2c9327cbb6a8a" }
+tower-clipboard = { git = "https://github.com/hyperlogue/tower", rev = "bbe84291a34a645c3b695a2ff3e2c9327cbb6a8a" }
+tower-terminal = { git = "https://github.com/hyperlogue/tower", rev = "bbe84291a34a645c3b695a2ff3e2c9327cbb6a8a" }
 tower-agents.workspace = true
-tower-protocol = { git = "https://github.com/hyperlogue/tower", rev = "68d2d321f3b26d13d0d2f2de12c8301ffbab3d64", features = ["framing"] }
+tower-protocol = { git = "https://github.com/hyperlogue/tower", rev = "bbe84291a34a645c3b695a2ff3e2c9327cbb6a8a", features = ["framing"] }
 # The dashboard speaks to a host's Tower over its (forwarded) socket.
-tower-client = { git = "https://github.com/hyperlogue/tower", rev = "68d2d321f3b26d13d0d2f2de12c8301ffbab3d64" }
+tower-client = { git = "https://github.com/hyperlogue/tower", rev = "bbe84291a34a645c3b695a2ff3e2c9327cbb6a8a" }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "process", "signal"] }

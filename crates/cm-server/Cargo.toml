@@ -19,7 +19,7 @@ path = "src/main.rs"
 [dependencies]
 cm-core = { path = "../cm-core" }
 tower-agents.workspace = true
-tower-pal = { git = "https://github.com/hyperlogue/tower", rev = "68d2d321f3b26d13d0d2f2de12c8301ffbab3d64" }
+tower-pal = { git = "https://github.com/hyperlogue/tower", rev = "bbe84291a34a645c3b695a2ff3e2c9327cbb6a8a" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "process", "signal"] }
 serde = { version = "1", features = ["derive"] }
