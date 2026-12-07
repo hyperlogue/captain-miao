@@ -2841,19 +2841,23 @@ esac
         // Keep the simulated account's login PATH private. A developer may
         // already have tower-cli installed alongside the test toolchain.
         let shell = bin.join("login");
-        executable(&bin.join("env"), r#"exec /usr/bin/env "$@""#);
         executable(
             &shell,
             r#"export PATH="${0%/*}"; [ "$1" = -l ] && [ "$2" = -c ] && exec /bin/sh -c "$3""#,
         );
+        let path = std::env::var("PATH").unwrap();
+        if !bin.join("env").exists() {
+            let env = std::env::split_paths(&path)
+                .map(|dir| dir.join("env"))
+                .find(|exe| exe.is_file())
+                .expect("env in the test toolchain");
+            std::os::unix::fs::symlink(std::path::absolute(env).unwrap(), bin.join("env")).unwrap();
+        }
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", script])
             .env("HOME", home)
             .env("SHELL", &shell)
-            .env(
-                "PATH",
-                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-            )
+            .env("PATH", format!("{}:{path}", bin.display()))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

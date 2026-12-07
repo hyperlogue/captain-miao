@@ -11621,24 +11621,21 @@ fn user_idled_tasks_do_not_inhibit_sleep() {
 }
 
 #[test]
-fn prevent_sleep_toggle_errors_when_unsupported() {
+fn unsupported_keep_awake_saves_the_preference_and_reports_why_it_is_inactive() {
     if crate::sleep::supported() {
         return; // Only meaningful on systems missing the inhibitor binary.
     }
     let mut d = TestDashboard::new(80, 10);
     assert!(!d.app.prevent_sleep_enabled, "default off when unsupported");
 
-    // Trying to enable should surface an error and leave the flag off.
     d.press_toggle('z');
-    assert!(
-        !d.app.prevent_sleep_enabled,
-        "toggle blocked when no backend"
-    );
+    assert_eq!(d.app.extra_prefs.prevent_sleep, Some(true));
+    assert!(!d.app.sleep_inhibitor.is_active());
     assert!(d.app.status_is_error, "an error message is shown");
     let msg = d.app.status_msg.as_deref().unwrap_or("");
     assert!(
-        msg.contains("Cannot enable"),
-        "error mentions failure: {msg}"
+        msg.contains(crate::sleep::missing_reason()),
+        "status explains why keep-awake is inactive: {msg}"
     );
 }
 

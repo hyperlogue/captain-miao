@@ -315,7 +315,15 @@ mod tests {
     ///   "unknown terminal type" is worse than one that under-reports.
     #[test]
     fn the_wrapper_fixes_the_environment_libshpool_hands_it() {
-        let joined = shell_words::join(["sh", "-lc", POOL_SHELL, "_", "/usr/bin/env"]);
+        let joined = shell_words::join([
+            "sh",
+            "-lc",
+            POOL_SHELL,
+            "_",
+            "sh",
+            "-c",
+            r#"printf 'TERM=%s\nCOLORTERM=%s\n' "$TERM" "$COLORTERM""#,
+        ]);
         let parts = shell_words::split(&joined).expect("libshpool re-splits --cmd");
         assert_eq!(parts.first().map(String::as_str), Some("sh"));
         let read_env = |vars: &[(&str, &str)]| -> Vec<String> {

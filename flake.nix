@@ -77,11 +77,8 @@
           ++ map (t: fenix.packages.${system}.targets.${t}.stable.rust-std) crossTargets
         );
 
-        # `craneLib.cleanCargoSource` keeps only `.rs` / `.toml` / `Cargo.lock`,
-        # which drops `assets/logo/*.gray` — the masks `src/app/logo.rs` embeds
-        # with `include_bytes!`, so the build fails at compile time without
-        # them. A source filter can't see a compile-time file dependency, so
-        # keep `assets/` explicitly alongside the Rust sources.
+        # Keep embedded scripts and artwork, cm-core's test fixtures,
+        # and the runner that isolates Cargo tests.
         #
         # Nothing here embeds a server payload: every package builds with
         # CM_SERVER_PAYLOAD_MANIFEST unset, so `build.rs` embeds nothing. Nix
@@ -98,7 +95,12 @@
             src = lib.cleanSource root;
             # Reproducible regardless of the checkout's directory name.
             name = "source";
-            filter = path: type: isAsset path || craneLib.filterCargoSources path type;
+            filter = path: type:
+              isAsset path
+              || path == "${toString root}/.cargo/test-runner"
+              || path == "${toString root}/src/backend/host_queries/workdirs.sh"
+              || lib.hasPrefix "${toString root}/crates/cm-core/src/" path
+              || craneLib.filterCargoSources path type;
           };
 
         commonArgs = {
@@ -116,6 +118,10 @@
         captain-miao = craneLib.buildPackage (commonArgs
           // {
             inherit cargoArtifacts;
+            nativeCheckInputs =
+              commonArgs.nativeCheckInputs
+              ++ [pkgs.git pkgs.openssh]
+              ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.procps;
             meta.mainProgram = "miao";
           });
 
@@ -145,6 +151,7 @@
           // {
             inherit cargoArtifacts;
             pname = "captain-miao-server";
+            env.TERMINFO_DIRS = "${pkgs.ncurses}/share/terminfo";
             cargoExtraArgs = "--locked -p captain-miao-server";
             meta.mainProgram = "miao-server";
           });

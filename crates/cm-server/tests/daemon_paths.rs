@@ -55,6 +55,9 @@ impl Host {
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm-256color")
             .stdin(Stdio::null());
+        if let Some(dirs) = std::env::var_os("TERMINFO_DIRS") {
+            cmd.env("TERMINFO_DIRS", dirs);
+        }
         if let Some(runtime) = runtime {
             cmd.env("XDG_RUNTIME_DIR", self.root.path().join(runtime));
         }

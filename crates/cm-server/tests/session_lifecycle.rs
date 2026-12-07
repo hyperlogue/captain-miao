@@ -335,17 +335,19 @@ async fn sessions_recover_and_remain_controllable_across_connection_and_cleanup_
     // no turn/start replay. The native session is unaffected.
     codex.stop().await;
     peer.rows_until(|rows| {
-        rows.values()
-            .filter(|s| !s.codex_mode.is_native())
-            .all(|s| s.codex_connected == Some(false))
+        ["alpha", "beta"].into_iter().all(|id| {
+            rows.values()
+                .any(|s| s.session_id.as_deref() == Some(id) && s.codex_connected == Some(false))
+        })
     })
     .await;
     assert_eq!(peer.row("native").status, SessionStatus::Idle);
     codex = CodexServer::start(host.codex_socket()).await;
     peer.rows_until(|rows| {
-        rows.values()
-            .filter(|s| !s.codex_mode.is_native())
-            .all(|s| s.codex_connected == Some(true))
+        ["alpha", "beta"].into_iter().all(|id| {
+            rows.values()
+                .any(|s| s.session_id.as_deref() == Some(id) && s.codex_connected == Some(true))
+        })
     })
     .await;
     assert_eq!(peer.row("alpha").session_id.as_deref(), Some("alpha"));

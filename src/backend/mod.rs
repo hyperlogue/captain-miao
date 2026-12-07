@@ -5064,7 +5064,7 @@ mod tests {
         std::fs::create_dir(&project).unwrap();
         let home = home.path().to_str().unwrap();
         let path = "~/two words";
-        let command = r#"printf '%s\n' "$MIAO_WORKDIR" "$MIAO_WORKSPACE""#;
+        let command = r#"test "$MIAO_WORKDIR" = "$PWD" && : > "$MIAO_WORKSPACE""#;
         let ShellPlan::Local {
             cwd,
             argv: Some(argv),
@@ -5079,14 +5079,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success());
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap().trim_end(),
-            format!(
-                "{}\n{}",
-                project.canonicalize().unwrap().display(),
-                work_tab_workspace_name(path)
-            )
-        );
+        assert!(project.join(work_tab_workspace_name(path)).is_file());
         assert!(matches!(
             local_shell_plan(path, home, Some("  ")),
             ShellPlan::Local { argv: None, .. }
