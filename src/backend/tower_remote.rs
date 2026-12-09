@@ -1964,6 +1964,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tower_upstream_checks_run_at_most_once_a_minute_per_checkout() {
+        use super::super::{RemoteBackend, Transport};
+        use cm_core::vcs::RemoteCheck;
+        use serde_json::json;
+        let tower = MockTower::start(vec![], vec![], &[]);
+        let checkout = |head: &str| {
+            json!({"result":{"id":"checkout_1","path":"~/proj","system":"git","branch":"main",
+                "head":head,"dirty":false,"conflicts":false,"locked":false,"prunable":false,
+                "available":true,"tracking_ref":"origin/main","ahead":0,"behind":0,
+                "observed_at":1,"revision":1}})
+        };
+        tower.replies.lock().unwrap().extend([
+            (
+                "hello",
+                json!({"result":{"protocol_version":tower_protocol::PROTOCOL_VERSION,
+                "capabilities":[tower_protocol::CHECKOUT_RESOLVE_CAPABILITY, "vcs.remote.v1"]}}),
+            ),
+            ("checkout.resolve", checkout("ab12")),
+            (
+                "vcs.remote",
+                json!({"result":{"checkout_id":"checkout_1","reference":"refs/heads/main",
+                "oid":"cd34","ahead":1,"behind":3,"checked_at":4_000_000_000_000u64}}),
+            ),
+        ]);
+        let (mut remote, _, _) = RemoteBackend::build(
+            &Transport::Ssh {
+                target: "fixture.invalid".into(),
+                local_sock: PathBuf::new(),
+                options: vec!["-F".into(), "/dev/null".into(), "-oForwardAgent=no".into()],
+                forwards: vec![],
+                clipboard: false,
+                tower: true,
+            },
+            HostId("fixture".into()),
+        );
+        let mut link = tower.link();
+        Arc::get_mut(&mut link).unwrap().enabled = true;
+        Arc::get_mut(&mut remote).unwrap().tower = Some(link);
+        let timeout = Duration::from_secs(3);
+        let status = |refresh| remote.vcs_status_within(timeout, "~/proj".into(), refresh);
+
+        let local = status(false).await.unwrap();
+        assert_eq!(local.remote_check, RemoteCheck::NotChecked);
+        assert_eq!(tower.calls("vcs.remote"), 0);
+        for _ in 0..2 {
+            let snap = status(true).await.unwrap();
+            assert_eq!((snap.ahead, snap.behind), (1, 3));
+            assert_eq!(
+                snap.remote_check,
+                RemoteCheck::Checked { at: 4_000_000_000 }
+            );
+        }
+        let quiet = status(false).await.unwrap();
+        assert_eq!(
+            quiet.remote_check,
+            RemoteCheck::Checked { at: 4_000_000_000 }
+        );
+        assert_eq!(tower.calls("vcs.remote"), 1);
+
+        // Counts measured from another HEAD no longer apply, and the
+        // cooldown still holds.
+        tower
+            .replies
+            .lock()
+            .unwrap()
+            .insert("checkout.resolve", checkout("ef56"));
+        let moved = status(true).await.unwrap();
+        assert_eq!(
+            (moved.ahead, moved.remote_check),
+            (0, RemoteCheck::NotChecked)
+        );
+        assert_eq!(tower.calls("vcs.remote"), 1);
+    }
+
+    #[tokio::test]
     async fn tower_history_uses_per_harness_limits_and_only_app_server_codex() {
         use crate::agent::AgentKind;
         use serde_json::json;

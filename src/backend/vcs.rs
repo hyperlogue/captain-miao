@@ -6,7 +6,7 @@ mod tower;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 #[cfg(test)]
 pub(crate) use tower::Outgoing;
-pub(crate) use tower::{Plan, Prepared};
+pub(crate) use tower::{Plan, Prepared, RemoteChecks};
 
 // A session channel makes sshd create its agent socket. Keeping stdin open
 // holds that socket for exactly one RPC, including network Git preparation.
@@ -20,10 +20,29 @@ impl RemoteBackend {
         refresh_remote: bool,
     ) -> Option<cm_core::vcs::VcsSnapshot> {
         if let Some(tower) = self.ssh_tower() {
-            return tokio::time::timeout(within, tower::status(tower, &cwd))
+            let started = Instant::now();
+            let (mut snap, checkout) = tokio::time::timeout(within, tower::status(tower, &cwd))
                 .await
                 .ok()
-                .flatten();
+                .flatten()?;
+            let Some(c) = checkout.filter(|_| {
+                snap.outcome == cm_core::vcs::VcsOutcome::Ready
+                    && !snap.detached
+                    && snap.upstream.is_some()
+            }) else {
+                return Some(snap);
+            };
+            if refresh_remote && self.tower_checks.claim(tower, &c) {
+                let remaining = within.saturating_sub(started.elapsed());
+                let reply = self
+                    .tower_git(remaining, |socket| {
+                        tower::check_remote(tower, &c.id, socket)
+                    })
+                    .await;
+                self.tower_checks.record(&c, reply);
+            }
+            self.tower_checks.apply(&c, &mut snap);
+            return Some(snap);
         }
         let started = Instant::now();
         let reply = self
@@ -244,8 +263,12 @@ impl RemoteBackend {
         let link = self
             .ssh_tower()
             .ok_or("The host backend changed; prepare the operation again")?;
-        self.tower_git(within, |socket| tower::execute(link, plan, socket))
-            .await
+        let result = self
+            .tower_git(within, |socket| tower::execute(link, plan, socket))
+            .await;
+        // Even a failed or uncertain operation may have changed the remote.
+        self.tower_checks.invalidate();
+        result
     }
 
     async fn request_during_agent_session(

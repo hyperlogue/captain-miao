@@ -1889,6 +1889,8 @@ pub(crate) struct RemoteBackend {
     /// when it is not. Over a socket only this machine's own daemon has one
     /// ([`Self::connect_this_machine`]).
     tower: Option<Arc<tower_remote::TowerLink>>,
+    /// Rate limit and evidence for Tower's upstream checks.
+    tower_checks: vcs::RemoteChecks,
 }
 
 /// How long a session stays presumed dead on the strength of the dashboard's own
@@ -2202,6 +2204,7 @@ impl RemoteBackend {
             recovery_active,
             log,
             tower,
+            tower_checks: Default::default(),
         });
         (backend, shared, rx)
     }
