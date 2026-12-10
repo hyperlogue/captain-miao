@@ -2032,9 +2032,9 @@ fn arm_logo_recompose(logo_recompose_at: &mut Option<Instant>) {
 /// switch migrates an existing session. Returns whether one queued restart
 /// advanced; cleanup and its result are handled on later event-loop ticks.
 ///
-/// Non-Codex agents must finish teardown before the replacement opens. Codex's
-/// launcher has its own handoff gate, so its replacement window can open first.
-/// Explicit window closure follows the replacement in either case.
+/// Miao's Codex launcher can open its replacement window ahead of cleanup.
+/// Tower reserves the conversation before opening the window, so its old
+/// session must finish teardown first, as for non-Codex agents.
 ///
 /// `spec.kill_old` gates teardown and the eventual window closure. It's true for
 /// user-initiated restarts (the session is live, so the old child must be torn
@@ -2106,6 +2106,14 @@ async fn advance_restart(app: &mut App, restarts: &mut super::restart::Restarts)
         }
         app.set_status("Restarting: waiting for cleanup".into(), false);
         return true;
+    }
+    // Tower can resume in place under the same binding token. Retire the
+    // confirmed old window while its binding still identifies that opening.
+    if job.cleanup_confirmed
+        && crate::backend::is_tower_key(&spec.key)
+        && let Some(window) = job.window.take()
+    {
+        finish_kill_window(app, &spec.host, window);
     }
     let agent = spec.agent;
     let session_id = spec.session_id;

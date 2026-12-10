@@ -38,11 +38,12 @@ pub(super) struct Job {
     pub(super) window: Option<KillWindow>,
 }
 impl Job {
-    /// Codex launchers wait for the old owner before acquiring their thread.
-    /// Other agents can resume immediately, so end their owner before opening.
+    /// Miao's Codex launcher can wait for a thread handoff. Tower checks
+    /// ownership when reserving the replacement, before its launcher starts.
     pub(super) fn needs_cleanup_before_launch(&self) -> bool {
         self.spec.kill_old
-            && self.spec.agent != crate::agent::AgentKind::Codex
+            && (self.spec.agent != crate::agent::AgentKind::Codex
+                || crate::backend::is_tower_key(&self.spec.key))
             && !self.cleanup_confirmed
     }
 
@@ -319,6 +320,22 @@ mod tests {
             flags: SessionFlags::default(),
             kill_old: true,
         }
+    }
+
+    #[test]
+    fn tower_codex_restart_waits_for_cleanup_before_reserving() {
+        let mut restarts = Restarts::default();
+        let tower_session = spec(0x8000_0001);
+        restarts.enqueue(vec![tower_session], |_, _| BindingPresence::Missing);
+        let job = restarts.next().unwrap();
+        assert!(
+            job.needs_cleanup_before_launch(),
+            "Tower still owns the conversation"
+        );
+        restarts.finish(job, KillOutcome::Signalled);
+        let result = restarts.try_recv().unwrap();
+        assert!(restarts.continue_after_cleanup(&result));
+        assert!(!restarts.next().unwrap().needs_cleanup_before_launch());
     }
 
     #[tokio::test]
