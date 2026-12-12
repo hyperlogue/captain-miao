@@ -19,40 +19,41 @@ drafting and reviewing, including generated files and formatting or lockfile
 updates. Separately requested work, such as release-skill maintenance, can
 proceed independently.
 
-Run `r3 guide` and `r3 guide files` with the available CLI, and follow that
-executable's current publication and feedback workflow. Use `r3 --help` for
-command details. When using a local checkout, check its executable version:
-source changes do not establish that its compiled binary is current. Follow
-the guide's version-mismatch instructions; a warning does not invalidate a
-successful publication. Publish the draft:
+Before first use in a session, run `allgather guide` and `allgather doc guide`.
+Read `allgather doc guide files` and `allgather doc create --help` for the
+current upload workflow. Set `version` to the proposed version without the
+leading `v`. Publish only the draft to the Captain Miao project and request
+owner review.
 
 ```sh
-r3 create --kind files --dir "$release_notes_dir" --file release-notes.md \
-  --title 'Release notes'
+allgather doc create --kind files --project captain-miao \
+  --root "$release_notes_dir" --path release-notes.md \
+  --title "Captain Miao v$version release notes" --request-review \
+  --summary "Please review and approve the v$version release notes." --json
 ```
 
-Share the returned stable artifact URL and retain its ID and version sequence.
-Obtain release-note sign-off before applying the release. Reuse approval already
-given for those exact notes, or an explicit instruction to skip review.
-
-Supported harnesses subscribe automatically on publication. Follow the guide
-for subscription failures; while subscribed, continue independent work or end
-the turn rather than polling or blocking on review. When feedback arrives,
-fetch and claim its threads, inspect their recorded targets, and revise the
-draft. Publish the complete file set under the same artifact ID:
+Share the returned `url`. Save `id` as `doc_id`, `publication.seq` as
+`seq`, and the review task ID from `publication.review.id`. Continue
+independent work or end the turn while awaiting review. When feedback
+arrives, read the review task with `allgather task context` or fetch a
+submitted batch with `allgather doc comments "$doc_id" --batch "$batch_id"`.
+Inspect the comments and revise the draft in the same document.
 
 ```sh
-r3 publish <artifact-id> --dir "$release_notes_dir" --file release-notes.md \
-  --expected <latest-version-sequence>
+allgather doc publish "$doc_id" --root "$release_notes_dir" \
+  --path release-notes.md --expected-seq "$seq" --request-review \
+  --summary "Please review and approve the revised v$version release notes." --json
 ```
 
-On a sequence conflict, inspect the newer publication before retrying. Follow
-the guide to reply to each thread and re-anchor verified locations after
-publication; the human controls thread resolution. Thread resolution or
-comment delivery alone is not release-note sign-off.
+Use the returned version sequence for the next revision. On a sequence
+conflict, inspect the newer version before revising. For an uncertain write,
+preserve the original retry key, content and revision guards. Reply to threads
+with `allgather doc comment` and update anchors as described in the document
+guide. Comment delivery alone does not indicate approval. Reuse sign-off for
+the exact notes or an explicit instruction to skip review.
 
-If r3 publication is unavailable, report the blocker and keep release files
-unchanged until the user chooses an alternative.
+If Allgather publication is unavailable, report the blocker and keep release
+files unchanged until the user chooses an alternative.
 
 After sign-off, apply the approved entry to `CHANGELOG.md`. Changelog-only work
 ends under the normal repository commit rules. For a full release, continue
