@@ -29,14 +29,42 @@ pub(crate) struct Overrides {
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct Inventory {
+    harnesses: Vec<Entry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct Entry {
+    harness: String,
+    #[serde(flatten)]
+    catalog: Catalog,
+}
+
+impl Inventory {
+    pub(crate) fn get(&self, agent: crate::agent::AgentKind) -> Option<&Catalog> {
+        let id = crate::tower::harness(agent)?.id();
+        self.harnesses
+            .iter()
+            .find(|entry| entry.harness == id)
+            .map(|entry| &entry.catalog)
+    }
+}
+
+struct CachedInventory {
+    generation: u64,
+    fetched: tokio::time::Instant,
+    inventory: Arc<Inventory>,
+}
+
+#[derive(Debug, Default, Clone, serde::Deserialize)]
 pub(crate) struct Catalog {
     pub models: Vec<Model>,
     #[serde(default)]
     pub default_efforts: Vec<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct Model {
     pub id: String,
     pub label: String,
@@ -110,6 +138,7 @@ pub(crate) struct TowerLink {
     ssh_setup: OnceLock<tokio::sync::Mutex<HostSshSetup>>,
     version: Mutex<Option<String>>,
     capabilities: Mutex<Vec<String>>,
+    inventory: tokio::sync::Mutex<Option<CachedInventory>>,
     /// The build whose deploy last failed, and when, so a host that refuses
     /// it is not sent tens of megabytes on every reconnect.
     refused: Mutex<Option<(String, Instant)>>,
@@ -277,6 +306,7 @@ impl TowerLink {
             ssh_setup: OnceLock::new(),
             version: Mutex::default(),
             capabilities: Mutex::default(),
+            inventory: Default::default(),
             cli: Mutex::default(),
             preparing: tokio::sync::Mutex::default(),
             socket: Mutex::default(),
@@ -474,16 +504,40 @@ impl TowerLink {
         self.open_with_options(spec, Overrides::default()).await
     }
 
-    pub(crate) async fn catalog(&self, agent: crate::agent::AgentKind) -> anyhow::Result<Catalog> {
-        let harness = crate::tower::harness(agent)
-            .ok_or_else(|| anyhow::anyhow!(crate::agent::UNKNOWN_AGENT_REFUSAL))?;
-        let mut params = serde_json::json!({"harness":harness.id()});
-        if harness == tower_agents::Harness::Codex {
-            params["mode"] = "app-server".into();
+    fn current_inventory(&self, cache: &Option<CachedInventory>) -> Option<Arc<Inventory>> {
+        let cached = cache.as_ref()?;
+        (cached.generation == self.generation.load(Ordering::Relaxed)
+            && cached.fetched.elapsed() < Duration::from_secs(300))
+        .then(|| cached.inventory.clone())
+    }
+
+    /// A warm launcher can paint every row immediately, even before the next tick.
+    pub(crate) fn cached_inventory(&self) -> Option<Arc<Inventory>> {
+        let cache = self.inventory.try_lock().ok()?;
+        self.current_inventory(&cache)
+    }
+
+    /// One read for the whole host. Only inventory readers take this lock.
+    pub(crate) async fn launch_inventory(&self) -> anyhow::Result<Arc<Inventory>> {
+        let mut cache = self.inventory.lock().await;
+        if let Some(current) = self.current_inventory(&cache) {
+            return Ok(current);
         }
-        Ok(serde_json::from_value(
-            self.request("session.launch_options", params).await?,
-        )?)
+        self.ready().await.map_err(anyhow::Error::msg)?;
+        let (generation, data) = self
+            .rpc_with_generation("session.launch_options", serde_json::json!({}))
+            .await?;
+        anyhow::ensure!(
+            generation == self.generation.load(Ordering::Relaxed) && self.supports(LAUNCH_OPTIONS),
+            "Tower launch options came from a retired connection"
+        );
+        let inventory = Arc::new(serde_json::from_value::<Inventory>(data)?);
+        *cache = Some(CachedInventory {
+            generation,
+            fetched: tokio::time::Instant::now(),
+            inventory: inventory.clone(),
+        });
+        Ok(inventory)
     }
 
     pub(crate) async fn open_with_options(
@@ -684,9 +738,23 @@ impl TowerLink {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, Failure> {
+        self.rpc_with_generation(method, params)
+            .await
+            .map(|(_, reply)| reply)
+    }
+
+    async fn rpc_with_generation(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<(u64, serde_json::Value), Failure> {
         let idempotent = matches!(
             method,
-            "agent.get" | "session.kill" | "session.tags.patch" | "session.attention.clear"
+            "session.launch_options"
+                | "agent.get"
+                | "session.kill"
+                | "session.tags.patch"
+                | "session.attention.clear"
         );
         let mut retried = false;
         loop {
@@ -754,9 +822,11 @@ impl TowerLink {
                         }
                         sample.1 = Some(started.elapsed());
                     }
-                    return serde_json::to_value(result).map_err(|e| {
-                        Failure::other(format!("`{method}` answered unreadably: {e}"))
-                    });
+                    return serde_json::to_value(result)
+                        .map(|value| (generation, value))
+                        .map_err(|e| {
+                            Failure::other(format!("`{method}` answered unreadably: {e}"))
+                        });
                 }
                 Err(error @ (Error::NotSent(_) | Error::Disconnected(_))) => {
                     self.release(generation).await;
@@ -2388,16 +2458,36 @@ esac
         let tower = MockTower::start(vec![], vec![], &[]);
         tower.replies.lock().unwrap().extend([
             ("hello",json!({"result":{"protocol_version":tower_protocol::PROTOCOL_VERSION,"capabilities":[LAUNCH_OPTIONS]}})),
-            ("session.launch_options",json!({"result":{"models":[{"id":"model-1","label":"Example","efforts":["high"]}]}})),
+            ("session.launch_options",json!({"result":{"harnesses":[
+                {"harness":"codex","models":[{"id":"model-1","label":"Example","efforts":["high"]}]},
+                {"harness":"claude-code","models":[]}
+            ]}})),
         ]);
         let link = tower.link();
-        let catalog = link.catalog(agent).await.unwrap();
-        assert_eq!(catalog.models[0].id, "model-1");
+        let (first, second) = tokio::join!(link.launch_inventory(), link.launch_inventory());
+        let inventory = first.unwrap();
+        assert!(Arc::ptr_eq(&inventory, &second.unwrap()));
+        assert_eq!(inventory.get(agent).unwrap().models[0].id, "model-1");
+        assert!(inventory.get(crate::agent::AgentKind::Claude).is_some());
+        assert!(inventory.get(crate::agent::AgentKind::Pi).is_none());
+        assert!(link.cached_inventory().is_some());
+        assert_eq!(tower.calls("session.launch_options"), 1);
+        link.inventory.lock().await.as_mut().unwrap().fetched -= Duration::from_secs(301);
+        assert!(link.cached_inventory().is_none());
+        link.launch_inventory().await.unwrap();
+        assert_eq!(tower.calls("session.launch_options"), 2);
+        let (generation, _) = link.connection().await.unwrap();
+        link.release(generation).await;
+        link.connection().await.unwrap();
+        assert!(link.cached_inventory().is_none());
+        link.launch_inventory().await.unwrap();
+        assert_eq!(tower.calls("session.launch_options"), 3);
         link.open_with_options(spec(), options).await.unwrap();
         let calls = tower.calls.lock().unwrap();
         let params =
             |method: &str| &calls.iter().find(|c| c["method"] == method).unwrap()["params"];
-        assert_eq!(params("session.launch_options")["mode"], "app-server");
+        assert_eq!(params("session.launch_options"), &json!({}));
+        assert_eq!(params("session.open")["mode"], "app-server");
         let opened = params("session.open");
         assert_eq!(opened["model"], "model-1");
         assert_eq!(opened["effort"], "high");

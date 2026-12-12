@@ -847,6 +847,13 @@ impl App {
         };
         let agent = *agent;
         let host = host.clone();
+        if !self.launcher.available(agent) {
+            self.picker
+                .as_mut()?
+                .picker
+                .set_error("Harness unavailable on this host. Choose another harness or host.");
+            return None;
+        }
         let worktree = worktree.as_ref().map(|a| a.requested_name());
         let cwd = self.selected_workdir();
         if cwd.is_empty() {

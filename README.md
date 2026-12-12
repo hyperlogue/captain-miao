@@ -97,10 +97,17 @@ From search, `Ctrl-t` and `Ctrl-h` cycle harnesses and hosts. For harnesses
 that support worktrees, press `Ctrl-g`, optionally type a name, then press
 `Enter` to accept or `Esc` to disarm. Press `Enter` again to launch.
 
-Model and effort choices apply only to the new session. They require a
-Tower daemon advertising `session.launch-options.v1`. The currently pinned
-Tower build lacks this capability, so these rows show defaults. Changing
-host or harness clears both overrides.
+On a pooled local or SSH host running a Tower daemon with
+`session.launch-options.v1`, the launcher shows installed harnesses in
+preference order. Select a model to see its supported effort levels.
+Claude Code uses aliases and Codex uses the host’s model catalog.
+Changing host or harness clears both overrides. Older daemons and direct
+local launches use the harness defaults.
+
+Miao requests the whole catalog once per host and reuses it for five
+minutes or until Tower reconnects. Switching harnesses and reopening the
+launcher use the same result. Tower also caches discovery for five minutes,
+so installation changes can take up to ten minutes to appear.
 
 Press `r` to resume a conversation. In the picker, press `Ctrl-o` to filter
 by agent and host (`0` for all, `qwertyuiop` per agent). Press `Enter` to apply

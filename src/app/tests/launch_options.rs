@@ -179,3 +179,38 @@ fn long_directory_siblings_stay_distinguishable_in_split_view() {
     d.press_ctrl(KeyCode::Char('l'));
     assert_eq!(picker_input_text(&d.app), base.trim_end_matches('/'));
 }
+
+#[test]
+fn inventory_keeps_preference_order_and_never_silently_retargets() {
+    let mut d = with_hosts(1, 100, 24);
+    d.app.new_session_agent = AgentKind::Pi;
+    d.app.agent_order = vec![
+        (AgentKind::Claude, true),
+        (AgentKind::Codex, true),
+        (AgentKind::Pi, true),
+        (AgentKind::Kimi, false),
+    ];
+    d.press(KeyCode::Char('O'));
+    let inventory = std::sync::Arc::<crate::backend::tower_remote::Inventory>::new(
+        serde_json::from_value(serde_json::json!({"harnesses":[
+            {"harness":"codex","models":[{"id":"sample","label":"Sample","efforts":["high"]}]},
+            {"harness":"claude-code","models":[]},
+            {"harness":"kimi","models":[]}
+        ]}))
+        .unwrap(),
+    );
+    d.app.use_inventory(AgentKind::Pi, inventory.clone());
+    assert_eq!(
+        d.app.enabled_harnesses(),
+        [AgentKind::Claude, AgentKind::Codex]
+    );
+    assert!(d.press(KeyCode::Enter).is_none());
+    assert!(d.render().contains("Harness unavailable"));
+    d.app.select_harness(AgentKind::Codex);
+    d.app.use_inventory(AgentKind::Codex, inventory);
+    let view = d.render();
+    assert!(
+        view.contains("Sample") && view.contains("choose a model first"),
+        "{view}"
+    );
+}

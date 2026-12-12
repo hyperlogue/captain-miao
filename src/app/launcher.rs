@@ -4,7 +4,7 @@ use super::{
     App, PickerKind, canonicalize_typed_workdir,
     format::{clear_overlay, truncate_str},
 };
-use crate::backend::tower_remote::{Catalog, LAUNCH_OPTIONS, Overrides};
+use crate::backend::tower_remote::{Catalog, Inventory, LAUNCH_OPTIONS, Overrides};
 use crate::{agent::AgentKind, backend::Backend, state::HostId};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -15,14 +15,18 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+use std::sync::Arc;
+
 const KEYS: &str = "qwerasdf";
-const CATALOG: &str = "launch-catalog";
 const COMPLETE: &str = "directory-suggestions";
+
 #[derive(Default)]
 pub(super) struct Launcher {
     pub focus: Option<usize>,
     pub options: Overrides,
     pub catalog: Catalog,
+    inventory: Option<Arc<Inventory>>,
+    loading: bool,
     reason: &'static str,
     page: usize,
     width: u16,
@@ -32,6 +36,12 @@ pub(super) struct Launcher {
 }
 
 impl Launcher {
+    pub(super) fn available(&self, agent: AgentKind) -> bool {
+        self.inventory
+            .as_ref()
+            .is_none_or(|list| list.get(agent).is_some())
+    }
+
     fn model(&self) -> Option<usize> {
         let id = self.options.model.as_ref()?;
         self.catalog.models.iter().position(|m| &m.id == id)
@@ -45,7 +55,6 @@ impl Launcher {
 
 impl App {
     pub(super) fn refresh_catalog(&mut self) {
-        self.operations.cancel_read(CATALOG);
         self.workdir_generation = self.workdir_generation.wrapping_add(1);
         let Some(active) = &mut self.picker else {
             return;
@@ -59,6 +68,8 @@ impl App {
                 .picker
                 .set_error("Model and effort reset for the new target");
         }
+        self.launcher.inventory = None;
+        self.launcher.loading = false;
         self.launcher.catalog = Catalog::default();
         self.launcher.reason = "Tower required";
         let Some(link) = self
@@ -72,34 +83,39 @@ impl App {
             self.launcher.reason = "Tower upgrade required";
             return;
         }
+        if let Some(inventory) = link.cached_inventory() {
+            self.use_inventory(agent, inventory);
+            return;
+        }
         self.launcher.reason = "Loading…";
+        self.launcher.loading = true;
+        // Keep the read alive across harness changes and picker closes. The
+        // same host can use the reply even if a different row is now focused.
         self.start_background(
-            CATALOG.into(),
+            format!("launch-catalog:{host}:{:p}", Arc::as_ptr(&link)),
             async move {
-                let result = link.catalog(agent).await;
+                let result = link.launch_inventory().await;
                 Ok((link, result))
             },
             move |app, (link, result)| {
                 let Some(PickerKind::Workdir {
-                    agent: current,
                     host: target,
+                    agent,
                     ..
                 }) = app.picker.as_ref().map(|a| &a.kind)
                 else {
                     return;
                 };
-                if *current != agent || *target != host {
+                if *target != host || !app.launcher.loading {
                     return;
                 }
                 let owner = app.backend_for(&host).and_then(Backend::launch_tower);
-                if !owner.is_some_and(|l| std::sync::Arc::ptr_eq(&link, l)) {
+                if !owner.is_some_and(|l| Arc::ptr_eq(l, &link)) {
                     return;
                 }
+                app.launcher.loading = false;
                 match result {
-                    Ok(catalog) => {
-                        app.launcher.catalog = catalog;
-                        app.launcher.reason = "Unsupported";
-                    }
+                    Ok(inventory) => app.use_inventory(*agent, inventory),
                     Err(_) => app.launcher.reason = "Catalog unavailable",
                 }
                 if app.launcher.focus == Some(2) && app.launcher.catalog.models.is_empty() {
@@ -109,8 +125,20 @@ impl App {
         );
     }
 
+    pub(super) fn use_inventory(&mut self, agent: AgentKind, inventory: Arc<Inventory>) {
+        self.launcher.reason = if let Some(catalog) = inventory.get(agent) {
+            self.launcher.catalog = catalog.clone();
+            "Unsupported"
+        } else {
+            "Harness unavailable"
+        };
+        self.launcher.inventory = Some(inventory);
+        if self.launcher.focus == Some(0) {
+            self.launcher.page = 0;
+        }
+    }
+
     pub(super) fn close_launcher(&mut self) {
-        self.operations.cancel_read(CATALOG);
         self.operations.cancel_read(COMPLETE);
         self.launcher = Launcher::default();
     }
@@ -249,7 +277,7 @@ impl App {
     pub(super) fn enabled_harnesses(&self) -> Vec<AgentKind> {
         self.agent_order
             .iter()
-            .filter_map(|(a, on)| on.then_some(*a))
+            .filter_map(|(a, on)| (*on && self.launcher.available(*a)).then_some(*a))
             .collect()
     }
 
@@ -369,9 +397,10 @@ impl App {
                 }
                 let choices = self.choices();
                 self.workdir_generation = self.workdir_generation.wrapping_add(1);
-                self.focus_setting((row + 1..4).find(|r| {
-                    !choices[*r].is_empty() || (*r == 2 && self.operations.contains(CATALOG))
-                }));
+                self.focus_setting(
+                    (row + 1..4)
+                        .find(|r| !choices[*r].is_empty() || (*r == 2 && self.launcher.loading)),
+                );
             }
         }
     }
@@ -454,7 +483,21 @@ impl App {
             };
             if options.is_empty() {
                 line.push_span(Span::styled(
-                    format!("Default · {}", self.launcher.reason),
+                    if r == 0 {
+                        "No enabled harnesses on host".into()
+                    } else if r == 3
+                        && self.launcher.options.model.is_none()
+                        && self
+                            .launcher
+                            .catalog
+                            .models
+                            .iter()
+                            .any(|m| !m.efforts.is_empty())
+                    {
+                        "Default · choose a model first".into()
+                    } else {
+                        format!("Default · {}", self.launcher.reason)
+                    },
                     dim,
                 ));
             } else {
