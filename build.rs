@@ -29,7 +29,13 @@ const TOWER_MANIFEST_ENV: &str = "CM_TOWER_PAYLOAD_MANIFEST";
 fn main() {
     println!("cargo::rerun-if-changed=src/backend/recovery_macos.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        cc::Build::new()
+        let mut recovery = cc::Build::new();
+        // For native macOS builds, cc's apple-macosx and Nix's apple-darwin
+        // name the same target. Keep the wrapper's warning for cross builds.
+        if std::env::var_os("HOST") == std::env::var_os("TARGET") {
+            recovery.env("NIX_CC_WRAPPER_SUPPRESS_TARGET_WARNING", "1");
+        }
+        recovery
             .file("src/backend/recovery_macos.c")
             .warnings(true)
             .warnings_into_errors(true)
