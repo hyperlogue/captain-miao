@@ -33,7 +33,11 @@ pub(super) struct Launcher {
     pub options: Overrides,
     pub catalog: Catalog,
     pub(super) inventory: Option<Arc<Inventory>>,
-    loading: bool,
+    // Consume the opening row once, after filtering hidden models. A later
+    // dashboard refresh or a visit to model preferences must not reapply it.
+    initial: Option<Overrides>,
+    pub(super) loading: bool,
+    pub(super) pending_directory: Option<String>,
     reason: &'static str,
     // Only bracket navigation overrides the selected option’s page.
     page: Option<usize>,
@@ -50,6 +54,26 @@ impl Launcher {
             .is_none_or(|list| list.get(agent).is_some())
     }
 
+    fn preselect(&mut self, agent: AgentKind, initial: Overrides) {
+        if let Some(id) = initial.model {
+            let models = &self.catalog.models;
+            // Claude may report a context-window suffix on the same version.
+            let matched = models.iter().find(|m| m.id == id).or_else(|| {
+                let base = id.strip_suffix("[1m]")?;
+                models
+                    .iter()
+                    .find(|m| agent == AgentKind::Claude && m.id == base)
+            });
+            let Some(model) = matched else { return };
+            self.options.model = Some(model.id.clone());
+        }
+        self.options.effort = initial.effort.filter(|e| self.efforts().contains(e));
+    }
+
+    pub(super) fn waiting_for_initial(&self) -> bool {
+        self.loading && self.initial.is_some()
+    }
+
     fn model(&self) -> Option<usize> {
         let id = self.options.model.as_ref()?;
         self.catalog.models.iter().position(|m| &m.id == id)
@@ -62,7 +86,9 @@ impl Launcher {
 }
 
 impl App {
-    pub(super) fn refresh_catalog(&mut self) {
+    pub(super) fn refresh_catalog(&mut self, initial: Option<Overrides>) {
+        self.launcher.initial = initial.filter(|o| o.model.is_some() || o.effort.is_some());
+        self.launcher.pending_directory = None;
         self.workdir_generation = self.workdir_generation.wrapping_add(1);
         let Some(active) = &mut self.picker else {
             return;
@@ -94,12 +120,12 @@ impl App {
             self.use_inventory(agent, inventory);
             return;
         }
+        let key = format!("launch-catalog:{host}:{:p}", Arc::as_ptr(&link));
         self.launcher.reason = "Loading…";
-        self.launcher.loading = true;
         // Keep the read alive across harness changes and picker closes. The
         // same host can use the reply even if a different row is now focused.
         self.start_background(
-            format!("launch-catalog:{host}:{:p}", Arc::as_ptr(&link)),
+            key.clone(),
             async move {
                 let result = link.launch_inventory().await;
                 Ok((link, result))
@@ -120,26 +146,44 @@ impl App {
                 if !owner.is_some_and(|l| Arc::ptr_eq(l, &link)) {
                     return;
                 }
-                app.launcher.loading = false;
-                match result {
-                    Ok(inventory) => app.use_inventory(*agent, inventory),
-                    Err(_) => app.launcher.reason = "Catalog unavailable",
-                }
-                if app.launcher.focus == Some(2) && app.launcher.catalog.models.is_empty() {
-                    app.focus_setting((!app.launcher.efforts().is_empty()).then_some(3));
-                }
+                app.finish_catalog(*agent, result.ok());
             },
         );
+        self.launcher.loading = self.operations.contains(&key);
+        if !self.launcher.loading {
+            self.launcher.reason = "Catalog unavailable";
+        }
+    }
+
+    pub(super) fn finish_catalog(&mut self, agent: AgentKind, inventory: Option<Arc<Inventory>>) {
+        self.launcher.loading = false;
+        if let Some(inventory) = inventory {
+            self.use_inventory(agent, inventory);
+        } else {
+            self.launcher.reason = "Catalog unavailable";
+        }
+        if self.launcher.focus == Some(2) && self.launcher.catalog.models.is_empty() {
+            self.focus_setting((!self.launcher.efforts().is_empty()).then_some(3));
+        }
+        if let Some(directory) = self.launcher.pending_directory.take()
+            && directory == self.selected_workdir()
+            && let Some(action) = self.submit_workdir()
+        {
+            self.pending_actions.push_back(action);
+        }
     }
 
     pub(super) fn use_inventory(&mut self, agent: AgentKind, inventory: Arc<Inventory>) {
+        let initial = self.launcher.initial.take();
         self.launcher.reason = if let Some(catalog) = inventory.get(agent) {
             self.launcher.catalog = catalog.clone();
             self.launcher
                 .catalog
                 .models
                 .retain(|model| !self.extra_prefs.model_hidden(agent, &model.id));
-            if self.launcher.options.model.is_some() && self.launcher.model().is_none() {
+            if let Some(initial) = initial {
+                self.launcher.preselect(agent, initial);
+            } else if self.launcher.options.model.is_some() && self.launcher.model().is_none() {
                 self.launcher.options = Overrides::default();
                 if let Some(active) = &mut self.picker {
                     active
@@ -313,7 +357,7 @@ impl App {
         if !agent.capabilities().worktrees && worktree.take().is_some() {
             active.picker.set_error("Worktree cleared for this harness");
         }
-        self.refresh_catalog();
+        self.refresh_catalog(None);
     }
 
     pub(super) fn enabled_harnesses(&self) -> Vec<AgentKind> {

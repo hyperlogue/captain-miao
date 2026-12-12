@@ -5797,7 +5797,13 @@ impl App {
         });
         self.sync_workdir_picker_list();
         self.preselect_workdir();
-        self.refresh_catalog();
+        let initial =
+            self.selected_session_ref()
+                .map(|s| crate::backend::tower_remote::Overrides {
+                    model: s.model.clone(),
+                    effort: s.effort.clone(),
+                });
+        self.refresh_catalog(initial);
         self.input_mode = InputMode::Picker;
     }
 
@@ -6092,7 +6098,7 @@ impl App {
         }
         self.search_changed();
         self.preselect_workdir();
-        self.refresh_catalog();
+        self.refresh_catalog(None);
     }
 
     /// Drop the highlighted recent-cwd from the workdir picker. Persists the

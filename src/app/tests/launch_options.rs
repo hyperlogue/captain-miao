@@ -456,3 +456,89 @@ fn claude_navigation_keeps_the_versioned_model_and_effort() {
         matches!(d.press(KeyCode::Enter),Some(Action::NewSessionSplit{options,..}) if options.model.as_deref()==Some("claude-fable-5-2") && options.effort.as_deref()==Some("xhigh"))
     );
 }
+
+fn focused_claude(model: &str, effort: &str) -> TestDashboard {
+    let mut d = with_hosts(2, 100, 24);
+    let mut row = session(1, "/home/test/project", SessionStatus::Idle);
+    row.model = Some(model.into());
+    row.effort = Some(effort.into());
+    d.set_sessions(vec![row]);
+    d.press(KeyCode::Char('O'));
+    d
+}
+
+fn claude_catalog() -> std::sync::Arc<crate::backend::tower_remote::Inventory> {
+    std::sync::Arc::new(
+        serde_json::from_value(serde_json::json!({"harnesses":[
+            {"harness":"claude-code","models":[
+                {"id":"claude-opus-5-5","label":"Opus 5.5","efforts":["high"]},
+                {"id":"claude-fable-5-2","label":"Fable 5.2","efforts":["high","xhigh"]}
+            ]}
+        ]}))
+        .unwrap(),
+    )
+}
+
+#[test]
+fn opening_row_is_matched_once_even_when_the_dashboard_changes() {
+    let mut d = focused_claude("claude-fable-5-2[1m]", "xhigh");
+    d.set_sessions(vec![session(2, "/home/test/other", SessionStatus::Idle)]);
+    d.app.use_inventory(AgentKind::Claude, claude_catalog());
+    assert!(launcher_selection(&mut d, "Fable 5.2"));
+    assert!(launcher_selection(&mut d, "xhigh"));
+    d.press_ctrl(KeyCode::Char('o'));
+    d.press(KeyCode::Char('3'));
+    d.press(KeyCode::Left);
+    d.app.use_inventory(AgentKind::Claude, claude_catalog());
+    assert!(launcher_selection(&mut d, "Opus 5.5"));
+    assert!(d.app.launcher.options.effort.is_none());
+}
+
+#[test]
+fn preselection_only_uses_visible_supported_choices_on_the_original_target() {
+    let mut d = focused_claude("claude-opus-5-5", "xhigh");
+    d.app.use_inventory(AgentKind::Claude, claude_catalog());
+    assert_eq!(
+        d.app.launcher.options.model.as_deref(),
+        Some("claude-opus-5-5")
+    );
+    assert!(d.app.launcher.options.effort.is_none());
+
+    let mut d = focused_claude("unavailable", "high");
+    d.app.use_inventory(AgentKind::Claude, claude_catalog());
+    assert_eq!(d.app.launcher.options, Default::default());
+
+    let mut d = focused_claude("claude-opus-5-5", "high");
+    d.app.extra_prefs =
+        serde_json::from_value(serde_json::json!({"hidden_models":{"claude":["claude-opus-5-5"]}}))
+            .unwrap();
+    d.app.use_inventory(AgentKind::Claude, claude_catalog());
+    assert_eq!(d.app.launcher.options, Default::default());
+
+    let mut d = focused_claude("claude-opus-5-5", "high");
+    d.press_ctrl(KeyCode::Char('h'));
+    d.app.use_inventory(AgentKind::Claude, claude_catalog());
+    assert_eq!(d.app.launcher.options, Default::default());
+}
+
+#[test]
+fn quick_enter_waits_for_the_catalog_and_further_input_cancels_it() {
+    let mut d = focused_claude("claude-fable-5-2", "high");
+    d.app.launcher.loading = true;
+    assert!(d.press(KeyCode::Enter).is_none());
+    d.app
+        .finish_catalog(AgentKind::Claude, Some(claude_catalog()));
+    assert!(
+        matches!(d.app.pending_actions.pop_front(),Some(Action::NewSessionSplit{options,..})
+        if options.model.as_deref()==Some("claude-fable-5-2") && options.effort.as_deref()==Some("high"))
+    );
+
+    let mut d = focused_claude("claude-fable-5-2", "high");
+    d.app.launcher.loading = true;
+    assert!(d.press(KeyCode::Enter).is_none());
+    d.press_ctrl(KeyCode::Char('o'));
+    d.app
+        .finish_catalog(AgentKind::Claude, Some(claude_catalog()));
+    assert!(d.app.pending_actions.is_empty());
+    assert_eq!(d.app.input_mode, InputMode::Picker);
+}

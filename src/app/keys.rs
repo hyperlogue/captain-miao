@@ -834,7 +834,7 @@ impl App {
 
     /// Validate without consuming the picker on failure, so either view can
     /// show its own inline error and let the user correct the launch.
-    fn submit_workdir(&mut self) -> Option<Action> {
+    pub(super) fn submit_workdir(&mut self) -> Option<Action> {
         let active = self.picker.as_ref()?;
         let PickerKind::Workdir {
             agent,
@@ -857,6 +857,10 @@ impl App {
         let worktree = worktree.as_ref().map(|a| a.requested_name());
         let cwd = self.selected_workdir();
         if cwd.is_empty() {
+            return None;
+        }
+        if self.launcher.waiting_for_initial() {
+            self.launcher.pending_directory = Some(cwd);
             return None;
         }
         match self.launch_workdir(agent, host, cwd, worktree) {
@@ -971,6 +975,8 @@ impl App {
     // =============================================================================
 
     fn handle_picker_key(&mut self, key: KeyEvent) -> Option<Action> {
+        // Further input cancels Enter queued behind the initial catalog.
+        self.launcher.pending_directory = None;
         // Held keys must not submit across a focus or overlay transition.
         if key.kind != KeyEventKind::Press
             && (key.code == KeyCode::Enter

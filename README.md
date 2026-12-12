@@ -110,7 +110,11 @@ On a pooled local or SSH host running a Tower daemon with
 preference order. Select a model to see its supported effort levels.
 Tower reads the host’s model catalogs for Claude Code and Codex.
 Claude Code shows versioned names when its local catalog is available.
-Rows with no selectable options show `Default`.
+When you open `O`, the launcher preselects the focused session’s model
+and effort if available. A hidden or unavailable model leaves both at
+`Default`. If only the effort is unavailable, the model stays selected.
+Pressing `Enter` while those choices load waits for the catalog.
+Another keystroke cancels the pending launch.
 Changing host or harness clears both overrides. Older daemons and direct
 local launches use the harness defaults.
 
