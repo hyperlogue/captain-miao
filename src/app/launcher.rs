@@ -283,7 +283,10 @@ impl App {
             }
             .to_string()
         };
-        p.set_text(&text);
+        if p.input.text() == text {
+            return;
+        }
+        p.set_text(text);
         self.search_changed();
     }
     pub(super) fn select_harness(&mut self, next: AgentKind) {
@@ -368,9 +371,14 @@ impl App {
             a.picker.inactive_input = row.is_some();
         }
     }
+
+    pub(super) fn toggle_launcher_focus(&mut self) {
+        self.focus_setting(self.launcher.focus.is_none().then_some(0));
+    }
+
     pub(super) fn settings_key(&mut self, key: KeyEvent) {
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc) {
-            self.focus_setting(self.launcher.focus.is_none().then_some(0));
+        if key.code == KeyCode::Esc {
+            self.focus_setting(None);
             return;
         }
         if !key.modifiers.is_empty() {
@@ -503,7 +511,7 @@ impl App {
                 if self.launcher.focus.is_some() {
                     "Settings"
                 } else {
-                    "Shift-Tab settings"
+                    "Ctrl-o settings"
                 },
                 host.0,
                 agent.label()

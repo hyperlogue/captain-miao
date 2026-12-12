@@ -40,12 +40,16 @@ fn inline_settings_follow_preferences_and_advance_without_eating_path_keys() {
     }
     d.press_ctrl(KeyCode::Char('o'));
     assert!(d.app.launch_options.is_none());
+    assert_eq!(d.app.launcher.focus, Some(0));
+    d.press_ctrl(KeyCode::Char('o'));
+    assert_eq!(d.app.launcher.focus, None);
+    assert_eq!(picker_input_text(&d.app), "qw12");
     let out = d.render();
     assert!(
         out.contains("q ⬡ Codex") && out.contains("w ✳ Claude") && !out.contains("Kimi"),
         "{out}"
     );
-    d.press(KeyCode::BackTab);
+    d.press_ctrl(KeyCode::Char('o'));
     d.press(KeyCode::Char('w'));
     assert_eq!(d.app.launcher.focus, Some(1));
     d.press(KeyCode::Char('w'));
@@ -62,7 +66,7 @@ fn settings_page_reaches_last_host_and_restores_each_search() {
     let mut d = with_hosts(30, 120, 24);
     d.press(KeyCode::Char('O'));
     d.press(KeyCode::Char('p'));
-    d.press(KeyCode::BackTab);
+    d.press_ctrl(KeyCode::Char('o'));
     d.press(KeyCode::Char('1'));
     for _ in 0..30 {
         let out = d.render();
@@ -88,10 +92,10 @@ fn settings_enter_launches_highlight_and_esc_returns_to_search() {
     d.app.recent_cwds.push("~/other".into());
     d.press(KeyCode::Char('O'));
     d.press(KeyCode::Down);
-    d.press(KeyCode::BackTab);
+    d.press_ctrl(KeyCode::Char('o'));
     d.press(KeyCode::Esc);
     assert_eq!(d.app.input_mode, InputMode::Picker);
-    d.press(KeyCode::BackTab);
+    d.press_ctrl(KeyCode::Char('o'));
     assert!(
         matches!(d.press(KeyCode::Enter),Some(Action::NewSessionSplit{cwd,..}) if cwd=="~/other")
     );
@@ -107,13 +111,13 @@ fn catalog_choices_advance_and_only_explicit_ids_reach_launch() {
     }))
     .unwrap();
     d.render();
-    d.press(KeyCode::BackTab);
+    d.press_ctrl(KeyCode::Char('o'));
     for c in "3we".chars() {
         d.press(KeyCode::Char(c));
     }
     assert_eq!(d.app.launcher.focus, None);
     assert_eq!(d.app.launcher.options.effort.as_deref(), Some("high"));
-    d.press(KeyCode::BackTab);
+    d.press_ctrl(KeyCode::Char('o'));
     for c in "3e".chars() {
         d.press(KeyCode::Char(c));
     }
@@ -235,6 +239,44 @@ fn tab_completes_the_highlighted_path_without_leaving_search() {
     assert_eq!(d.app.launcher.focus, None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeated_tab_keeps_pending_and_completed_remote_suggestions() {
+    use cm_core::protocol::{ClientFrame, ServerFrame};
+    let mut d = TestDashboard::new(100, 24);
+    let host = HostId("build".into());
+    let (remote, mut peer) = crate::backend::test_support::connected(host.clone());
+    d.app.backends.push(Backend::Remote(remote));
+    d.app.extra_prefs.host_order = Some(vec![host.0.clone()]);
+    d.app
+        .recent_dirs_cache
+        .insert(host, vec!["~/projects".into()]);
+    d.press(KeyCode::Char('O'));
+    d.press(KeyCode::Tab);
+    let (ClientFrame::CompletePath { req_id, .. }, reply) = peer.recv().await else {
+        panic!("expected directory lookup")
+    };
+    assert_eq!(picker_input_text(&d.app), "~/projects/");
+    d.press(KeyCode::Tab);
+    reply
+        .send(ServerFrame::PathCompletions {
+            req_id,
+            matches: vec!["~/projects/hovo/".into()],
+        })
+        .unwrap();
+    tokio::task::yield_now().await;
+    d.app.poll_operations();
+    d.press(KeyCode::Tab);
+    assert_eq!(
+        workdir_visible_paths(&d.app),
+        ["~/projects", "~/projects/hovo"]
+    );
+    assert!(
+        d.app.operations.is_empty(),
+        "unchanged path scheduled another lookup"
+    );
+    assert!(peer.is_empty());
+}
+
 #[test]
 fn directory_keys_follow_six_visible_rows_and_focus_host() {
     let mut d = with_hosts(3, 110, 24);
@@ -275,7 +317,7 @@ fn model_visibility_persists_by_harness_and_can_restore_hidden_choices() {
         {"harness":"codex","models":[{"id":"old","label":"Legacy","efforts":["low","high"]},{"id":"new","label":"Modern"}]}
     ]})).unwrap());
     d.app.use_inventory(AgentKind::Codex, inv);
-    d.press(KeyCode::BackTab);
+    d.press_ctrl(KeyCode::Char('o'));
     d.press(KeyCode::Char('3'));
     d.press(KeyCode::Char('w'));
     d.press(KeyCode::Char('m'));

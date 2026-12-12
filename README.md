@@ -90,13 +90,13 @@ fill the highlighted directory with a trailing slash and keep typing.
 
 `Ctrl-1` through `Ctrl-6` pick a numbered directory on the current screen
 and focus Host. If your terminal cannot distinguish Ctrl-number keys,
-highlight a directory with the arrows and press `Shift-Tab`.
+highlight a directory with the arrows and press `Ctrl-o`.
 
-`Shift-Tab` switches between search and settings. In settings, jump to
+`Ctrl-o` switches between search and settings. In settings, jump to
 Host, Harness, Model or Effort with `1`–`4`. Use the letter beside a choice
 (`qwerasdf`) to select it and advance. The brackets `[` and `]` change pages.
 `Enter` launches from either pane. `Esc` returns to search, then closes the
-launcher. The old launcher shortcut `Ctrl-o` now shows a hint.
+launcher.
 
 From search, `Ctrl-t` and `Ctrl-h` cycle harnesses and hosts. For harnesses
 that support worktrees, press `Ctrl-g`, optionally type a name, then press

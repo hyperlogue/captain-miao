@@ -3054,7 +3054,7 @@ fn launcher_reflows_without_hiding_controls() {
         };
         assert!(row("Type a path") < row("1 Host") && row("1 Host") < row("2 Harness"));
         assert!(row("2 Harness") < row("3 Model") && row("4 Effort") < row("Worktree"));
-        assert!(out.lines().last().unwrap().contains("Tab"));
+        assert!(out.lines().last().unwrap().contains("Ctrl-o"));
     }
 }
 

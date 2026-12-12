@@ -1016,9 +1016,9 @@ impl App {
         }
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o') {
             if matches!(active.kind, PickerKind::Workdir { .. }) {
-                active
-                    .picker
-                    .set_error("Shift-Tab switches between search and launch settings");
+                if key.kind == KeyEventKind::Press {
+                    self.toggle_launcher_focus();
+                }
             } else {
                 self.open_launch_options();
             }
@@ -1039,8 +1039,7 @@ impl App {
                 }
                 return None;
             }
-            if self.launcher.focus.is_some() || matches!(key.code, KeyCode::BackTab | KeyCode::Tab)
-            {
+            if self.launcher.focus.is_some() {
                 if key.kind != KeyEventKind::Press {
                     return None;
                 }

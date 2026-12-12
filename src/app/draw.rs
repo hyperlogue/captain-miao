@@ -1766,7 +1766,7 @@ impl App {
                         // Put launch choices before editing hints so the
                         // selector remains discoverable in narrow terminals.
                         spans = hint_pair(
-                            "Shift-Tab",
+                            "Ctrl-o",
                             if self.launcher.focus.is_some() {
                                 "search"
                             } else {
