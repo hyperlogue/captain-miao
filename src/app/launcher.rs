@@ -477,6 +477,14 @@ impl App {
             KeyCode::Char('m') => return self.open_launcher_models(),
             _ => {}
         }
+        self.choose_setting(row, code);
+    }
+
+    pub(super) fn cycle_launch_setting(&mut self, row: usize) {
+        self.choose_setting(row, KeyCode::Right);
+    }
+
+    fn choose_setting(&mut self, row: usize, code: KeyCode) {
         let choices = self.choices();
         let len = choices[row].len();
         if len == 0 {
@@ -548,7 +556,9 @@ impl App {
             _ => return,
         }
         self.workdir_generation = self.workdir_generation.wrapping_add(1);
-        self.launcher.page = None;
+        if self.launcher.focus == Some(row) || (row == 2 && self.launcher.focus == Some(3)) {
+            self.launcher.page = None;
+        }
         if matches!(code, KeyCode::Char(_)) {
             let choices = self.choices();
             self.focus_setting(
@@ -622,6 +632,28 @@ impl App {
                 .is_some_and(|cat| !cat.models.is_empty())
         {
             border.title_bottom(Line::from(" m model visibility ").right_aligned())
+        } else {
+            border
+        };
+        let border = if !settings_active && !active.picker.inactive_input {
+            let mut hints = Vec::new();
+            if !choices[2].is_empty() {
+                hints.push("Ctrl-y model");
+            }
+            if !choices[3].is_empty() {
+                hints.push("Ctrl-r effort");
+            }
+            if hints.is_empty() {
+                border
+            } else {
+                border.title_bottom(
+                    Line::styled(
+                        format!(" {} ", hints.join("   ")),
+                        Style::default().fg(Color::DarkGray),
+                    )
+                    .right_aligned(),
+                )
+            }
         } else {
             border
         };

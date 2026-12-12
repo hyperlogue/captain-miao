@@ -101,6 +101,10 @@ A shortcut letter (`qwerasdf`) selects and advances. `[` and `]` change pages.
 `Enter` launches from either pane. `Esc` returns to search, then closes the
 launcher.
 
+From either pane, `Ctrl-y` cycles visible models and `Ctrl-r` cycles the
+selected model’s reasoning effort. Both wrap through `Default` without
+moving focus. Changing models keeps the effort if the new model supports it.
+
 From search, `Ctrl-t` and `Ctrl-h` cycle harnesses and hosts. For harnesses
 that support worktrees, press `Ctrl-g`, optionally type a name, then press
 `Enter` to accept or `Esc` to disarm. Press `Enter` again to launch.

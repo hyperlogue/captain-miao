@@ -1032,6 +1032,14 @@ impl App {
         }
         if matches!(active.kind, PickerKind::Workdir { .. }) {
             if key.modifiers == KeyModifiers::CONTROL
+                && let KeyCode::Char(c @ ('y' | 'r')) = key.code
+            {
+                if key.kind == KeyEventKind::Press {
+                    self.cycle_launch_setting(if c == 'y' { 2 } else { 3 });
+                }
+                return None;
+            }
+            if key.modifiers == KeyModifiers::CONTROL
                 && let KeyCode::Char(c @ '1'..='6') = key.code
             {
                 if key.kind == KeyEventKind::Press {

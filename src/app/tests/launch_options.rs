@@ -542,3 +542,41 @@ fn quick_enter_waits_for_the_catalog_and_further_input_cancels_it() {
     assert!(d.app.pending_actions.is_empty());
     assert_eq!(d.app.input_mode, InputMode::Picker);
 }
+
+#[test]
+fn direct_cycles_preserve_search_and_focus_and_wrap_through_default() {
+    let mut d = focused_claude("claude-fable-5-2", "xhigh");
+    d.app.use_inventory(AgentKind::Claude, claude_catalog());
+    d.press(KeyCode::Char('p'));
+    let path = workdir_highlighted(&d.app);
+    let view = d.render();
+    assert!(
+        view.contains("Ctrl-y model") && view.contains("Ctrl-r effort"),
+        "{view}"
+    );
+    d.press_ctrl(KeyCode::Char('r'));
+    assert!(d.app.launcher.options.effort.is_none());
+    d.press_ctrl(KeyCode::Char('r'));
+    assert_eq!(d.app.launcher.options.effort.as_deref(), Some("high"));
+    d.press_ctrl(KeyCode::Char('y'));
+    assert_eq!(d.app.launcher.options, Default::default());
+    assert!(!d.render().contains("Ctrl-r effort"));
+    d.press_ctrl(KeyCode::Char('r'));
+    assert_eq!(d.app.launcher.options, Default::default());
+    d.press_ctrl(KeyCode::Char('y'));
+    assert_eq!(
+        d.app.launcher.options.model.as_deref(),
+        Some("claude-opus-5-5")
+    );
+    assert_eq!(picker_input_text(&d.app), "p");
+    assert_eq!(workdir_highlighted(&d.app), path);
+    assert_eq!(d.app.launcher.focus, None);
+    d.press_ctrl(KeyCode::Char('o'));
+    d.press_ctrl(KeyCode::Char('r'));
+    d.press_ctrl(KeyCode::Char('y'));
+    assert_eq!(d.app.launcher.focus, Some(0));
+    assert!(
+        matches!(d.press(KeyCode::Enter), Some(Action::NewSessionSplit{options,..})
+        if options.model.as_deref()==Some("claude-fable-5-2") && options.effort.as_deref()==Some("high"))
+    );
+}
