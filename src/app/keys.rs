@@ -1018,14 +1018,28 @@ impl App {
             if matches!(active.kind, PickerKind::Workdir { .. }) {
                 active
                     .picker
-                    .set_error("Tab switches between search and launch settings");
+                    .set_error("Shift-Tab switches between search and launch settings");
             } else {
                 self.open_launch_options();
             }
             return None;
         }
         if matches!(active.kind, PickerKind::Workdir { .. }) {
-            if self.launcher.focus.is_some() || matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            if key.modifiers == KeyModifiers::CONTROL
+                && let KeyCode::Char(c @ '1'..='6') = key.code
+            {
+                if key.kind == KeyEventKind::Press {
+                    self.pick_directory((c as u8 - b'1') as usize);
+                }
+                return None;
+            }
+            if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+                if key.kind == KeyEventKind::Press && self.launcher.focus.is_none() {
+                    self.fill_directory(false);
+                }
+                return None;
+            }
+            if self.launcher.focus.is_some() || matches!(key.code, KeyCode::BackTab | KeyCode::Tab)
             {
                 if key.kind != KeyEventKind::Press {
                     return None;

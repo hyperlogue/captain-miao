@@ -44,6 +44,10 @@ use super::format::{centered_rect, clear_overlay};
 use super::picker::TextInput;
 use super::tasks::TaskRule;
 use super::{Action, App, InputMode};
+mod models;
+use models::ModelPrefs;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 // =============================================================================
 // Categories, panes, and the overlay's state
@@ -132,6 +136,7 @@ pub(crate) struct PrefsState {
     pane: PrefsPane,
     /// The in-place editor for a text row, `Some` only while it is open.
     field: Option<TextInput>,
+    models: Option<ModelPrefs>,
 }
 
 impl PrefsState {
@@ -141,6 +146,7 @@ impl PrefsState {
             cursor: 0,
             pane: PrefsPane::Items,
             field: None,
+            models: None,
         }
     }
 }
@@ -175,6 +181,8 @@ pub(crate) struct PrefsOverrides {
     pub kitty_rc_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<AgentPref>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hidden_models: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_order: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +214,12 @@ pub(crate) struct PrefsOverrides {
 }
 
 impl PrefsOverrides {
+    pub(super) fn model_hidden(&self, agent: AgentKind, model: &str) -> bool {
+        self.hidden_models
+            .get(agent.cli_subcommand())
+            .is_some_and(|ids| ids.contains(model))
+    }
+
     /// Whether nothing is overridden — the `skip_serializing_if` for the whole
     /// `prefs` key. Spelled out field by field rather than derived from
     /// `PartialEq` with the default, so adding a field is a compile error here
@@ -216,6 +230,7 @@ impl PrefsOverrides {
             && self.pooled.is_none()
             && self.kitty_rc_password.is_none()
             && self.agents.is_none()
+            && self.hidden_models.is_empty()
             && self.host_order.is_none()
             && self.local_shell_command.is_none()
             && self.context_warning_tokens.is_none()
@@ -477,6 +492,10 @@ impl App {
     /// is a text-input mode like the pickers, and an open field must be able to
     /// swallow any character.
     pub(super) fn handle_prefs_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if self.editing_models() {
+            self.model_prefs_key(key);
+            return None;
+        }
         if self.prefs.as_ref().is_some_and(|p| p.field.is_some()) {
             match key.code {
                 KeyCode::Enter => {
@@ -513,6 +532,19 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.close_prefs(),
+            KeyCode::Char('m') if !ctrl => {
+                if let Some(st) = &self.prefs
+                    && st.category == PrefsCategory::Agents
+                    && st.pane == PrefsPane::Items
+                    && let Some(&(agent, _)) = self.agent_order.get(st.cursor)
+                {
+                    let host = self
+                        .selected_host()
+                        .cloned()
+                        .unwrap_or_else(|| self.default_host_or_local());
+                    self.show_models(agent, host, false);
+                }
+            }
             KeyCode::Char('R') => {
                 self.confirmation = Some(super::confirm::Confirmation::question(
                     "Reset preferences?",
@@ -1050,6 +1082,10 @@ impl App {
         let Some(st) = self.prefs.as_ref() else {
             return;
         };
+        if let Some(models) = &st.models {
+            self.draw_models(models, frame, area);
+            return;
+        }
         let popup = centered_rect(88, 76, area);
         clear_overlay(frame, popup);
         let title = " Preferences ";
@@ -1193,7 +1229,8 @@ impl App {
                     .collect();
                 return (
                     rows,
-                    "First enabled is o/O/r default. J/K reorder. x disable. Ctrl-t cycles this list.".into(),
+                    "m model visibility. J/K reorder. x disable. First enabled is o/O/r default."
+                        .into(),
                 );
             }
             PrefsCategory::General => {

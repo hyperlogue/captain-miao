@@ -2491,13 +2491,13 @@ fn workdir_picker_ctrl_t_overrides_backend_for_this_launch() {
     // the popup's own settings line.
     d.press(KeyCode::Char('O'));
     assert_eq!(d.app.input_mode, InputMode::Picker);
-    assert!(d.render().contains("· Claude ·"));
+    assert!(d.render().contains("· local · Claude"));
 
     // Ctrl-t flips the backend for this launch only — the settings line
     // follows, the persistent default does not.
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-    assert!(d.render().contains("· Codex ·"));
+    assert!(d.render().contains("· local · Codex"));
     assert_eq!(d.app.new_session_agent, AgentKind::Claude);
 
     // Submitting a free-form path launches with the overridden backend.
@@ -2574,7 +2574,10 @@ fn workdir_picker_ctrl_t_cycles_every_enabled_agent_in_order() {
                 panic!("expected the workdir picker");
             };
             assert_eq!(agent, expected, "Ctrl-T skipped an enabled agent");
-            assert!(d.render().contains(&format!("· {} ·", expected.label())));
+            assert!(
+                d.render()
+                    .contains(&format!("· local · {}", expected.label()))
+            );
             assert_eq!(d.app.new_session_agent, enabled[0]);
         }
     }
@@ -2654,7 +2657,7 @@ fn workdir_picker_ctrl_g_arms_a_worktree_for_this_launch() {
     assert_eq!(d.app.input_mode, InputMode::Picker);
     let out = d.render();
     assert!(out.contains("Ctrl-g"), "footer should offer the key: {out}");
-    assert!(out.contains("Worktree Off"), "off by default: {out}");
+    assert!(out.contains("Worktree   Off"), "off by default: {out}");
 
     // Ctrl-w is readline delete-previous-word on the path input — which is why
     // the toggle isn't spelled with the obvious mnemonic. Pinned here as well
@@ -2714,7 +2717,7 @@ fn workdir_picker_names_the_worktree() {
     let out = d.render();
     assert!(out.contains("feature-auth"), "{out}");
     assert!(
-        out.contains("· Claude ·"),
+        out.contains("· local · Claude"),
         "Ctrl-t must not switch agent mid-name: {out}"
     );
 
@@ -2744,7 +2747,7 @@ fn workdir_picker_esc_while_naming_disarms_the_worktree() {
     d.press(KeyCode::Esc);
     assert_eq!(d.app.input_mode, InputMode::Picker, "picker stays open");
     let out = d.render();
-    assert!(out.contains("Worktree Off"), "disarmed: {out}");
+    assert!(out.contains("Worktree   Off"), "disarmed: {out}");
 
     match d.press(KeyCode::Enter) {
         Some(Action::NewSessionSplit { worktree, .. }) => assert_eq!(worktree, None),
@@ -2768,9 +2771,9 @@ fn workdir_picker_hides_worktrees_for_an_agent_without_them() {
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
     let out = d.render();
-    assert!(out.contains("· Codex ·"));
+    assert!(out.contains("· local · Codex"));
     assert!(
-        out.contains("Worktree Unavailable"),
+        out.contains("Worktree   Unavailable"),
         "disarmed on switch: {out}"
     );
     assert!(!out.contains("Ctrl-g"), "hint hidden for Codex: {out}");
@@ -2805,13 +2808,13 @@ fn workdir_picker_defaults_to_local_host() {
     d.set_sessions(vec![session(1, "/home/test/a", SessionStatus::Idle)]);
 
     d.press(KeyCode::Char('O'));
-    assert!(d.render().contains("· Claude ·"));
+    assert!(d.render().contains("· local · Claude"));
     // With only the local host configured, Ctrl-h is a harmless no-op (no
     // remote to cycle to) and the host row stays on local.
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
     let out = d.render();
-    assert!(out.contains("· Claude ·"), "{out}");
+    assert!(out.contains("· local · Claude"), "{out}");
     assert!(out.contains("Host") && out.contains("local"), "{out}");
 
     for c in "/tmp/x".chars() {
@@ -3038,13 +3041,6 @@ fn resume_picker_scopes_ownership_to_the_agent_conversation_and_host() {
     }
 }
 
-/// The picker's live settings belong to the picker, not to the dashboard's
-/// footer ribbon: `Ctrl-t` has to visibly do something *inside* the popup the
-/// user is looking at. The ribbon keeps the static labels only.
-///
-/// And they sit *above* the input, not below the list: title, settings and the
-/// path being typed are the three things that decide what Enter does, so they
-/// read as one block rather than being separated by a screen of list.
 #[test]
 fn launcher_reflows_without_hiding_controls() {
     for width in [80, 120] {
@@ -3056,8 +3052,8 @@ fn launcher_reflows_without_hiding_controls() {
                 .position(|l| l.contains(s))
                 .unwrap_or_else(|| panic!("{s}: {out}"))
         };
-        assert_eq!(row("Type a path") == row("1 Harness"), width >= 116);
-        assert!(row("2 Host") < row("3 Model") && row("4 Effort") < row("Worktree"));
+        assert!(row("Type a path") < row("1 Host") && row("1 Host") < row("2 Harness"));
+        assert!(row("2 Harness") < row("3 Model") && row("4 Effort") < row("Worktree"));
         assert!(out.lines().last().unwrap().contains("Tab"));
     }
 }
@@ -6851,7 +6847,7 @@ fn workdir_picker_starts_with_the_focused_sessions_agent_and_host() {
             super::PickerKind::Workdir { agent: AgentKind::Codex, host: chosen, worktree: None, .. }
             if chosen == &host));
         let out = d.render();
-        assert!(out.contains(&format!("· Codex · {}", host.0)), "{out}");
+        assert!(out.contains(&format!("· {} · Codex", host.0)), "{out}");
         assert_eq!(out.matches("~/beta").count(), 1);
         assert_eq!(d.app.new_session_agent, AgentKind::Claude);
         assert_eq!(d.app.default_host_or_local(), HostId("cloud".into()));

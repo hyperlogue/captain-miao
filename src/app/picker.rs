@@ -688,6 +688,15 @@ impl Picker {
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect) {
+        self.draw_popup(frame, area, None);
+    }
+
+    pub(super) fn draw_popup(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        directory_loading: Option<bool>,
+    ) {
         let (w, h) = self.size_percent;
         let popup = centered_rect(w, h, area);
         clear_overlay(frame, popup);
@@ -713,6 +722,31 @@ impl Picker {
             false => Block::default()
                 .borders(Borders::ALL)
                 .title(format!(" {} ({counter}) ", self.title)),
+        };
+        let block = if let Some(loading) = directory_loading {
+            let accent = Style::default().fg(crate::config::get().colors.ui.title_fg);
+            let block =
+                block.title_bottom(Line::from(" Ctrl-1…6 select   Tab complete ").right_aligned());
+            let block = if self.inactive_input {
+                block
+            } else {
+                block.border_style(accent)
+            };
+            if loading {
+                block.title(
+                    Line::styled(
+                        " Loading… ",
+                        Style::default()
+                            .fg(crate::config::get().colors.ui.attention_fg)
+                            .bold(),
+                    )
+                    .right_aligned(),
+                )
+            } else {
+                block
+            }
+        } else {
+            block
         };
         let mut inner = block.inner(popup);
         frame.render_widget(block, popup);
@@ -813,7 +847,7 @@ impl Picker {
                 cursor_span,
                 Span::raw(after),
             ];
-            if !self.items.is_empty() {
+            if directory_loading.is_none() && !self.items.is_empty() {
                 spans.push(Span::styled(format!("   {visible}/{total}"), dim));
             }
             Line::from(spans)
@@ -839,6 +873,9 @@ impl Picker {
 
         let list_area = chunks[2];
         if visible == 0 {
+            if directory_loading == Some(true) {
+                return;
+            }
             let msg = if self.loading {
                 "Loading…"
             } else if total == 0 && !self.items.iter().any(|item| item.hidden) {
@@ -861,11 +898,7 @@ impl Picker {
             / (row_h + self.item_spacing) as usize)
             .max(1);
         let sel = self.cursor.min(visible - 1);
-        let start = if sel >= max_rows {
-            sel + 1 - max_rows
-        } else {
-            0
-        };
+        let start = (sel + 1).saturating_sub(max_rows);
         let end = (start + max_rows).min(visible);
 
         let title_width = (list_area.width as usize).saturating_sub(4);
@@ -923,6 +956,12 @@ impl Picker {
                 spans.push(Span::styled("\u{276F} ", chevron_style));
             } else {
                 spans.push(Span::raw("  "));
+            }
+            if directory_loading.is_some() {
+                spans.push(Span::styled(
+                    format!("{}  ", i - start + 1),
+                    Style::default().fg(cfg.colors.ui.title_fg).bold(),
+                ));
             }
             if prefix_slot > 0 {
                 if let Some((icon, color)) = &item.prefix {

@@ -5990,6 +5990,11 @@ impl App {
             .unwrap_or_else(|| self.backends[0].host_id())
     }
 
+    fn recent_dirs_operation(&self, host: &HostId) -> String {
+        let generation = self.recent_dirs_generation.get(host).copied().unwrap_or(0);
+        format!("recent-dirs:{}:{generation}", host.0)
+    }
+
     /// Return cached rows immediately and fetch a missing remote inventory in
     /// the background. Even a nominally connected host can stop answering.
     pub(super) fn host_recent_dirs(&mut self, host: &HostId) -> Vec<String> {
@@ -6010,7 +6015,7 @@ impl App {
         let generation = self.recent_dirs_generation.get(host).copied().unwrap_or(0);
         let host = host.clone();
         self.start_operation(
-            format!("recent-dirs:{}:{generation}", host.0),
+            self.recent_dirs_operation(&host),
             format!("Loading directories…\n{}", host.0), None,
             async move { remote.recent_workdirs().await },
             move |app, cwds| {

@@ -81,14 +81,19 @@ On macOS, system wake or network changes trigger an immediate connection check.
 The check waits three seconds before reconnecting stalled links.
 Recovery requires active Wi-Fi or VPN.
 
-The launcher opens with directory search focused. Type to filter recent paths
-and see matching folders from the selected host below them. Use ↑ and ↓ to
-highlight a path. At the end of the input, → fills the highlighted path and
-adds a slash. `Ctrl-l` fills its parent, so you can quickly find a sibling.
+The `O` popup opens with directory search focused. Type to filter recent
+paths and see matching folders from the selected host. A loading indicator
+appears while results are pending. Use ↑ and ↓ to scroll. Press `Tab` to
+fill the highlighted directory with a trailing slash and keep typing.
+→ at the end of the input also completes. `Ctrl-l` fills the parent and
 `Ctrl-d` forgets a recent directory.
 
-Press `Tab` to switch between search and launch settings. Jump to harness,
-host, model or effort with `1`–`4`. Use the letter beside a choice
+`Ctrl-1` through `Ctrl-6` pick a numbered directory on the current screen
+and focus Host. If your terminal cannot distinguish Ctrl-number keys,
+highlight a directory with the arrows and press `Shift-Tab`.
+
+`Shift-Tab` switches between search and settings. In settings, jump to
+Host, Harness, Model or Effort with `1`–`4`. Use the letter beside a choice
 (`qwerasdf`) to select it and advance. The brackets `[` and `]` change pages.
 `Enter` launches from either pane. `Esc` returns to search, then closes the
 launcher. The old launcher shortcut `Ctrl-o` now shows a hint.
@@ -103,6 +108,12 @@ preference order. Select a model to see its supported effort levels.
 Claude Code uses aliases and Codex uses the host’s model catalog.
 Changing host or harness clears both overrides. Older daemons and direct
 local launches use the harness defaults.
+
+Press `m` in launcher settings or on a harness in **Preferences → Agents**
+to manage model visibility. Use ↑ and ↓ to move, `Space` to hide or show
+a model, `r` to show all models for that harness, and `Esc` to return.
+Changes are saved immediately and apply across hosts. In Preferences,
+`Ctrl-h` cycles the host whose catalog you see.
 
 Miao requests the whole catalog once per host and reuses it for five
 minutes or until Tower reconnects. Switching harnesses and reopening the

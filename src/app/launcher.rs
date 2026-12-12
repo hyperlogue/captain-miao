@@ -25,12 +25,12 @@ pub(super) struct Launcher {
     pub focus: Option<usize>,
     pub options: Overrides,
     pub catalog: Catalog,
-    inventory: Option<Arc<Inventory>>,
+    pub(super) inventory: Option<Arc<Inventory>>,
     loading: bool,
     reason: &'static str,
     page: usize,
     width: u16,
-    lines_per_row: usize,
+    directory_rows: Option<usize>,
     pub matches: Vec<String>,
     pub searches: std::collections::HashMap<HostId, String>,
 }
@@ -128,12 +128,28 @@ impl App {
     pub(super) fn use_inventory(&mut self, agent: AgentKind, inventory: Arc<Inventory>) {
         self.launcher.reason = if let Some(catalog) = inventory.get(agent) {
             self.launcher.catalog = catalog.clone();
-            "Unsupported"
+            self.launcher
+                .catalog
+                .models
+                .retain(|model| !self.extra_prefs.model_hidden(agent, &model.id));
+            if self.launcher.options.model.is_some() && self.launcher.model().is_none() {
+                self.launcher.options = Overrides::default();
+                if let Some(active) = &mut self.picker {
+                    active
+                        .picker
+                        .set_error("Selected model hidden. Model and effort reset to default.");
+                }
+            }
+            if !catalog.models.is_empty() && self.launcher.catalog.models.is_empty() {
+                "All models hidden · m to manage"
+            } else {
+                "Unsupported"
+            }
         } else {
             "Harness unavailable"
         };
         self.launcher.inventory = Some(inventory);
-        if self.launcher.focus == Some(0) {
+        if matches!(self.launcher.focus, Some(1 | 2)) {
             self.launcher.page = 0;
         }
     }
@@ -224,6 +240,22 @@ impl App {
         );
     }
 
+    pub(super) fn pick_directory(&mut self, slot: usize) {
+        let Some(active) = &mut self.picker else {
+            return;
+        };
+        let p = &mut active.picker;
+        let rows = self.launcher.directory_rows.unwrap_or(6);
+        let index = (p.cursor + 1).saturating_sub(rows) + slot;
+        if slot >= rows || index >= p.filtered().len() {
+            return;
+        }
+        p.cursor = index;
+        p.user_selected = true;
+        self.repin_workdir_from_cursor();
+        self.focus_setting(Some(0));
+    }
+
     pub(super) fn fill_directory(&mut self, parent: bool) {
         let Some(active) = &mut self.picker else {
             return;
@@ -283,11 +315,11 @@ impl App {
 
     fn choices(&self) -> [Vec<String>; 4] {
         [
+            self.ordered_hosts().into_iter().map(|h| h.0).collect(),
             self.enabled_harnesses()
                 .iter()
                 .map(|a| a.label().to_string())
                 .collect(),
-            self.ordered_hosts().into_iter().map(|h| h.0).collect(),
             if self.launcher.catalog.models.is_empty() {
                 vec![]
             } else {
@@ -305,17 +337,28 @@ impl App {
         ]
     }
 
-    fn per_line(&self, row: usize, choices: &[String]) -> usize {
+    fn per_page(&self, row: usize, choices: &[String]) -> usize {
         use unicode_width::UnicodeWidthStr;
-        let longest = choices.iter().map(|s| s.width()).max().unwrap_or(1);
         if self.launcher.width == 0 {
             return KEYS.len();
         }
-        let width = self.launcher.width.saturating_sub(21) as usize;
-        (width / (longest + if row == 0 { 7 } else { 4 })).clamp(1, KEYS.len())
-    }
-    fn per_page(&self, row: usize, choices: &[String]) -> usize {
-        (self.per_line(row, choices) * self.launcher.lines_per_row.max(1)).min(KEYS.len())
+        let overhead = if row == 1 && crate::config::get().ui.table.agent_logos {
+            7
+        } else {
+            4
+        };
+        // Keep the same key count across pages, but don't charge every
+        // choice for the width of the longest label.
+        (2..=KEYS.len().min(choices.len()))
+            .rev()
+            .find(|&count| {
+                let reserve = if count < choices.len() { 22 } else { 13 };
+                let width = self.launcher.width.saturating_sub(reserve) as usize;
+                choices
+                    .chunks(count)
+                    .all(|page| page.iter().map(|s| s.width() + overhead).sum::<usize>() <= width)
+            })
+            .unwrap_or(1)
     }
 
     fn focus_setting(&mut self, row: Option<usize>) {
@@ -337,6 +380,10 @@ impl App {
         let Some(row) = self.launcher.focus else {
             return;
         };
+        if c == 'm' {
+            self.open_launcher_models();
+            return;
+        }
         let choices = self.choices();
         if let '1'..='4' = c {
             self.focus_setting(Some((c as u8 - b'1') as usize));
@@ -361,12 +408,12 @@ impl App {
                     return;
                 };
                 match row {
-                    0 => {
+                    1 => {
                         let Some(next) = agents.get(i) else { return };
                         self.select_harness(*next);
                     }
-                    1 => {
-                        let Some(next) = choices[1].get(i) else {
+                    0 => {
+                        let Some(next) = choices[0].get(i) else {
                             return;
                         };
                         if host.0 != *next {
@@ -406,15 +453,23 @@ impl App {
     }
 
     pub(super) fn draw_launcher(&mut self, frame: &mut Frame, area: Rect) {
-        let [search, settings] = if area.width >= 116 {
-            Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(area)
-        } else {
-            Layout::vertical([
-                Constraint::Min(4),
-                Constraint::Length(if area.height >= 18 { 11 } else { 7 }),
-            ])
-            .areas(area)
-        };
+        let width = (area.width - area.width / 6).min(96);
+        let height = area
+            .height
+            .saturating_sub(u16::from(area.height > 19))
+            .min(21);
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        let [search, settings] = Layout::vertical([
+            Constraint::Length(height.saturating_sub(7).min(10)),
+            Constraint::Min(0),
+        ])
+        .areas(popup);
+        self.launcher.directory_rows = Some(search.height.saturating_sub(4) as usize);
         let choices = self.choices();
         let Some(active) = &self.picker else { return };
         let PickerKind::Workdir {
@@ -426,34 +481,55 @@ impl App {
         else {
             return;
         };
-        active.picker.draw(frame, search);
+        let loading = self.operations.contains(COMPLETE)
+            || self.operations.contains(&self.recent_dirs_operation(host));
+        active.picker.draw_popup(frame, search, Some(loading));
         clear_overlay(frame, settings);
         let accent = Style::default()
             .fg(crate::config::get().colors.ui.title_fg)
             .bold();
         let dim = Style::default().dim();
-        let border = Block::default().borders(Borders::ALL).title(format!(
-            " {} · {} · {} ",
-            if self.launcher.focus.is_some() {
-                "Settings"
+        let colors = &crate::config::get().colors;
+        let hotkey = Style::default().fg(colors.ui.attention_fg).bold();
+        let border = Block::default()
+            .borders(Borders::ALL)
+            .border_style(if self.launcher.focus.is_some() {
+                accent
             } else {
-                "Tab settings"
-            },
-            agent.label(),
-            host.0
-        ));
+                Style::default()
+            })
+            .title(format!(
+                " {} · {} · {} ",
+                if self.launcher.focus.is_some() {
+                    "Settings"
+                } else {
+                    "Shift-Tab settings"
+                },
+                host.0,
+                agent.label()
+            ));
+        let border = if self.launcher.focus.is_some()
+            && self
+                .launcher
+                .inventory
+                .as_ref()
+                .and_then(|inv| inv.get(*agent))
+                .is_some_and(|cat| !cat.models.is_empty())
+        {
+            border.title_bottom(Line::from(" m model visibility ").right_aligned())
+        } else {
+            border
+        };
         let body = border.inner(settings);
         frame.render_widget(border, settings);
-        let lines_per_row = (body.height.saturating_sub(1) as usize / 4).clamp(1, 3);
-        if body.width != self.launcher.width || self.launcher.lines_per_row != lines_per_row {
-            self.launcher.lines_per_row = lines_per_row;
+        if body.width != self.launcher.width {
             self.launcher.page = 0;
         }
         self.launcher.width = body.width;
         let agents = self.enabled_harnesses();
         let selected = [
+            choices[0].iter().position(|h| h == &host.0),
             agents.iter().position(|a| a == agent),
-            choices[1].iter().position(|h| h == &host.0),
             Some(self.launcher.model().map_or(0, |i| i + 1)),
             Some(
                 self.launcher
@@ -465,14 +541,15 @@ impl App {
             ),
         ];
         let mut lines = Vec::new();
-        for (r, label) in ["Harness", "Host", "Model", "Effort"].iter().enumerate() {
+        let gap = body.height.saturating_sub(5) as usize;
+        for (r, label) in ["Host", "Harness", "Model", "Effort"].iter().enumerate() {
             let focused = self.launcher.focus == Some(r);
             let mut line = Line::from(Span::styled(
                 format!("{}{} {label:<8} ", if focused { "›" } else { " " }, r + 1),
                 if focused { accent.reversed() } else { accent },
             ));
             let options = &choices[r];
-            let per_line = self.per_line(r, options);
+
             let size = self.per_page(r, options);
             let pages = options.len().div_ceil(size);
             let selected_idx = selected[r];
@@ -482,52 +559,55 @@ impl App {
                 selected_idx.unwrap_or(0) / size
             };
             if options.is_empty() {
-                line.push_span(Span::styled(
-                    if r == 0 {
-                        "No enabled harnesses on host".into()
-                    } else if r == 3
-                        && self.launcher.options.model.is_none()
-                        && self
-                            .launcher
-                            .catalog
-                            .models
-                            .iter()
-                            .any(|m| !m.efforts.is_empty())
-                    {
-                        "Default · choose a model first".into()
-                    } else {
-                        format!("Default · {}", self.launcher.reason)
-                    },
-                    dim,
-                ));
+                line.push_span("  ");
+                line.push_span(Span::raw(if r == 1 {
+                    "No enabled harnesses on host".into()
+                } else if r == 3
+                    && self.launcher.options.model.is_none()
+                    && self
+                        .launcher
+                        .catalog
+                        .models
+                        .iter()
+                        .any(|m| !m.efforts.is_empty())
+                {
+                    "Default · choose a model first".into()
+                } else {
+                    format!("Default · {}", self.launcher.reason)
+                }));
             } else {
-                if pages > 1 {
-                    line.push_span(Span::styled(format!("[{}/{}] ", page + 1, pages), dim));
-                }
                 for (j, value) in options.iter().enumerate().skip(page * size).take(size) {
-                    if j % size != 0 && (j % size).is_multiple_of(per_line) {
-                        lines.push(line);
-                        line = Line::raw("            ");
-                    }
                     line.push_span(Span::styled(
-                        format!(" {} ", KEYS.as_bytes()[j % size] as char),
-                        dim,
+                        format!("  {} ", KEYS.as_bytes()[j % size] as char),
+                        hotkey,
                     ));
                     let style = if Some(j) == selected_idx {
-                        accent.reversed()
+                        Style::default().bold().reversed()
                     } else {
                         Style::default()
                     };
-                    if r == 0 && crate::config::get().ui.table.agent_logos {
+                    if r == 1 && crate::config::get().ui.table.agent_logos {
                         let graphics = self.logo.caps.is_some_and(|size| size.w > 0 && size.h > 0);
                         line.push_span(super::agent_logos::launcher_icon(agents[j], graphics));
                         line.push_span(" ");
                     }
-                    let available = (body.width as usize).saturating_sub(line.width());
+                    let available = (body.width as usize)
+                        .saturating_sub(line.width() + if pages > 1 { 10 } else { 0 });
                     line.push_span(Span::styled(truncate_str(value, available), style));
                 }
+                if pages > 1 {
+                    let badge = format!("[{}/{}] ", page + 1, pages);
+                    let pad = (body.width as usize).saturating_sub(line.width() + badge.len());
+                    line.push_span(Span::styled(format!("{:pad$}{badge}", ""), accent));
+                }
+            }
+            if focused {
+                line = line.style(Style::default().bg(colors.picker.highlight_bg));
             }
             lines.push(line);
+            if r < gap {
+                lines.push(Line::default());
+            }
         }
         let name = match worktree {
             Some(w) if w.naming => format!("{}▏ Enter done  Esc cancel", w.name.text()),
@@ -537,7 +617,7 @@ impl App {
             None => "Unavailable".into(),
         };
         lines.push(Line::from(vec![
-            Span::styled("   Worktree ", accent),
+            Span::styled("   Worktree   ", accent),
             Span::raw(name),
             Span::styled(
                 if agent.capabilities().worktrees {

@@ -1766,7 +1766,7 @@ impl App {
                         // Put launch choices before editing hints so the
                         // selector remains discoverable in narrow terminals.
                         spans = hint_pair(
-                            "Tab",
+                            "Shift-Tab",
                             if self.launcher.focus.is_some() {
                                 "search"
                             } else {
@@ -1781,7 +1781,7 @@ impl App {
                         } else {
                             spans.extend(hint_pair("Esc", "cancel"));
                             spans.extend(hint_pair("Ctrl-l", "parent"));
-                            spans.extend(hint_pair("→", "complete"));
+                            spans.extend(hint_pair("Tab", "complete"));
                             spans.extend(hint_pair("↑/↓", "navigate"));
                             spans.extend(hint_pair("Ctrl-d", "drop dir"));
                             spans.extend(hint_pair("Ctrl-t", "harness"));
@@ -1817,6 +1817,16 @@ impl App {
                 let mut spans = hint_pair("j/k", "scroll");
                 spans.extend(hint_pair("g/G", "top/bottom"));
                 spans.extend(hint_pair("Esc", "close"));
+                spans
+            }
+            InputMode::Prefs if self.editing_models() => {
+                let mut spans = hint_pair("Space", "toggle");
+                spans.extend(hint_pair("↑/↓", "move"));
+                spans.extend(hint_pair("r", "show all"));
+                spans.extend(hint_pair("Esc", "back"));
+                if self.picker.is_none() {
+                    spans.extend(hint_pair("Ctrl-h", "host"));
+                }
                 spans
             }
             InputMode::Prefs => {

@@ -45,7 +45,7 @@ fn inline_settings_follow_preferences_and_advance_without_eating_path_keys() {
         out.contains("q ⬡ Codex") && out.contains("w ✳ Claude") && !out.contains("Kimi"),
         "{out}"
     );
-    d.press(KeyCode::Tab);
+    d.press(KeyCode::BackTab);
     d.press(KeyCode::Char('w'));
     assert_eq!(d.app.launcher.focus, Some(1));
     d.press(KeyCode::Char('w'));
@@ -62,8 +62,8 @@ fn settings_page_reaches_last_host_and_restores_each_search() {
     let mut d = with_hosts(30, 120, 24);
     d.press(KeyCode::Char('O'));
     d.press(KeyCode::Char('p'));
-    d.press(KeyCode::Tab);
-    d.press(KeyCode::Char('2'));
+    d.press(KeyCode::BackTab);
+    d.press(KeyCode::Char('1'));
     for _ in 0..30 {
         let out = d.render();
         if let Some((before, _)) = out.split_once(" host-29") {
@@ -76,6 +76,8 @@ fn settings_page_reaches_last_host_and_restores_each_search() {
         matches!(&d.app.picker.as_ref().unwrap().kind,super::super::PickerKind::Workdir{host,..} if host.0=="host-29")
     );
     assert_eq!(picker_input_text(&d.app), "");
+    assert_eq!(d.app.launcher.focus, Some(1));
+    d.press(KeyCode::Esc);
     d.press_ctrl(KeyCode::Char('h'));
     assert_eq!(picker_input_text(&d.app), "p");
 }
@@ -86,10 +88,10 @@ fn settings_enter_launches_highlight_and_esc_returns_to_search() {
     d.app.recent_cwds.push("~/other".into());
     d.press(KeyCode::Char('O'));
     d.press(KeyCode::Down);
-    d.press(KeyCode::Tab);
+    d.press(KeyCode::BackTab);
     d.press(KeyCode::Esc);
     assert_eq!(d.app.input_mode, InputMode::Picker);
-    d.press(KeyCode::Tab);
+    d.press(KeyCode::BackTab);
     assert!(
         matches!(d.press(KeyCode::Enter),Some(Action::NewSessionSplit{cwd,..}) if cwd=="~/other")
     );
@@ -105,13 +107,13 @@ fn catalog_choices_advance_and_only_explicit_ids_reach_launch() {
     }))
     .unwrap();
     d.render();
-    d.press(KeyCode::Tab);
+    d.press(KeyCode::BackTab);
     for c in "3we".chars() {
         d.press(KeyCode::Char(c));
     }
     assert_eq!(d.app.launcher.focus, None);
     assert_eq!(d.app.launcher.options.effort.as_deref(), Some("high"));
-    d.press(KeyCode::Tab);
+    d.press(KeyCode::BackTab);
     for c in "3e".chars() {
         d.press(KeyCode::Char(c));
     }
@@ -145,6 +147,7 @@ async fn stale_completions_cannot_replace_a_newer_search() {
         panic!("expected second lookup")
     };
     assert_eq!(prefix, "~/ap");
+    assert!(d.render().contains("Loading…"));
     reply
         .send(ServerFrame::PathCompletions {
             req_id,
@@ -157,6 +160,7 @@ async fn stale_completions_cannot_replace_a_newer_search() {
     });
     tokio::task::yield_now().await;
     d.app.poll_operations();
+    assert!(!d.render().contains("Loading…"));
     assert_eq!(workdir_highlighted(&d.app), "~/apple");
     assert_eq!(
         workdir_visible_paths(&d.app),
@@ -213,4 +217,80 @@ fn inventory_keeps_preference_order_and_never_silently_retargets() {
         view.contains("Sample") && view.contains("choose a model first"),
         "{view}"
     );
+}
+
+#[test]
+fn tab_completes_the_highlighted_path_without_leaving_search() {
+    let mut d = with_hosts(1, 80, 24);
+    d.app.recent_cwds = vec!["~/projects/hovo/".into()];
+    d.press(KeyCode::Char('O'));
+    for c in "~/projects/".chars() {
+        d.press(KeyCode::Char(c));
+    }
+    if workdir_highlighted(&d.app).trim_end_matches('/') != "~/projects/hovo" {
+        d.press(KeyCode::Down);
+    }
+    d.press(KeyCode::Tab);
+    assert_eq!(picker_input_text(&d.app), "~/projects/hovo/");
+    assert_eq!(d.app.launcher.focus, None);
+}
+
+#[test]
+fn directory_keys_follow_six_visible_rows_and_focus_host() {
+    let mut d = with_hosts(3, 110, 24);
+    d.app.recent_cwds = (1..=9).map(|i| format!("~/folder-{i}")).collect();
+    d.press(KeyCode::Char('O'));
+    let out = d.render();
+    assert!(
+        out.contains("6  ~/folder-6") && !out.contains("~/folder-7"),
+        "{out}"
+    );
+    for _ in 0..7 {
+        d.press(KeyCode::Down);
+    }
+    let out = d.render();
+    assert!(
+        out.contains("1  ~/folder-3") && out.contains("6  ~/folder-8"),
+        "{out}"
+    );
+    d.press_ctrl(KeyCode::Char('2'));
+    assert_eq!(d.app.launcher.focus, Some(0));
+    assert_eq!(workdir_highlighted(&d.app), "~/folder-4");
+    assert!(
+        matches!(d.press(KeyCode::Enter),Some(Action::NewSessionSplit{cwd,..}) if cwd=="~/folder-4")
+    );
+}
+
+#[test]
+fn model_visibility_persists_by_harness_and_can_restore_hidden_choices() {
+    let mut d = with_hosts(3, 100, 24);
+    let dir = tempfile::tempdir().unwrap();
+    d.app.dashboard_state = super::super::dashboard_state::DashboardState::new(
+        dir.path().join("dashboard-overrides.json"),
+        env!("CARGO_PKG_VERSION"),
+    );
+    d.app.new_session_agent = AgentKind::Codex;
+    d.press(KeyCode::Char('O'));
+    let inv=std::sync::Arc::new(serde_json::from_value(serde_json::json!({"harnesses":[
+        {"harness":"codex","models":[{"id":"old","label":"Legacy","efforts":["low","high"]},{"id":"new","label":"Modern"}]}
+    ]})).unwrap());
+    d.app.use_inventory(AgentKind::Codex, inv);
+    d.press(KeyCode::BackTab);
+    d.press(KeyCode::Char('3'));
+    d.press(KeyCode::Char('w'));
+    d.press(KeyCode::Char('m'));
+    assert!(d.render().contains("Model visibility"));
+    d.press(KeyCode::Char(' '));
+    d.press(KeyCode::Esc);
+    assert_eq!(d.app.input_mode, InputMode::Picker);
+    assert!(d.app.launcher.options.model.is_none());
+    assert!(!d.render().contains("Legacy"));
+    d.app.extra_prefs = Default::default();
+    d.app.load_overrides();
+    assert!(d.app.extra_prefs.model_hidden(AgentKind::Codex, "old"));
+    assert!(!d.app.extra_prefs.model_hidden(AgentKind::Claude, "old"));
+    d.press(KeyCode::Char('m'));
+    d.press(KeyCode::Char('r'));
+    d.press(KeyCode::Esc);
+    assert!(d.render().contains("Legacy"));
 }
