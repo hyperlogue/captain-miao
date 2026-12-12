@@ -400,9 +400,7 @@ impl Command {
             Command::JumpBottom => "jump to bottom",
             Command::FocusSelected => "focus selected window",
             Command::NewSession => "new session (same host, cwd & agent)",
-            Command::NewSessionPrompt => {
-                "new session (choose cwd; Ctrl-o for agent & host; Ctrl-g for a worktree)"
-            }
+            Command::NewSessionPrompt => "new session (Tab for settings, Ctrl-g for a worktree)",
             Command::ResumePicker => "resume picker",
             // Only ever a fork. The "/ resume selected in place" half dates from
             // before the key refused to plain-resume, which it now does rather

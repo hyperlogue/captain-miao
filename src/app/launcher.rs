@@ -1,0 +1,521 @@
+//! New-session settings share the directory picker's lifetime. Only the
+//! focused row consumes option letters, so paths retain readline editing.
+use super::{
+    App, PickerKind, canonicalize_typed_workdir,
+    format::{clear_overlay, truncate_str},
+};
+use crate::backend::tower_remote::{Catalog, LAUNCH_OPTIONS, Overrides};
+use crate::{agent::AgentKind, backend::Backend, state::HostId};
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::Style,
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
+};
+
+const KEYS: &str = "qwerasdf";
+const CATALOG: &str = "launch-catalog";
+const COMPLETE: &str = "directory-suggestions";
+#[derive(Default)]
+pub(super) struct Launcher {
+    pub focus: Option<usize>,
+    pub options: Overrides,
+    pub catalog: Catalog,
+    reason: &'static str,
+    page: usize,
+    width: u16,
+    lines_per_row: usize,
+    pub matches: Vec<String>,
+    pub searches: std::collections::HashMap<HostId, String>,
+}
+
+impl Launcher {
+    fn model(&self) -> Option<usize> {
+        let id = self.options.model.as_ref()?;
+        self.catalog.models.iter().position(|m| &m.id == id)
+    }
+    fn efforts(&self) -> &[String] {
+        self.model().map_or(&self.catalog.default_efforts, |i| {
+            &self.catalog.models[i].efforts
+        })
+    }
+}
+
+impl App {
+    pub(super) fn refresh_catalog(&mut self) {
+        self.operations.cancel_read(CATALOG);
+        self.workdir_generation = self.workdir_generation.wrapping_add(1);
+        let Some(active) = &mut self.picker else {
+            return;
+        };
+        let PickerKind::Workdir { agent, host, .. } = &active.kind else {
+            return;
+        };
+        let (agent, host) = (*agent, host.clone());
+        if std::mem::take(&mut self.launcher.options) != Overrides::default() {
+            active
+                .picker
+                .set_error("Model and effort reset for the new target");
+        }
+        self.launcher.catalog = Catalog::default();
+        self.launcher.reason = "Tower required";
+        let Some(link) = self
+            .backend_for(&host)
+            .and_then(Backend::launch_tower)
+            .cloned()
+        else {
+            return;
+        };
+        if !link.supports(LAUNCH_OPTIONS) {
+            self.launcher.reason = "Tower upgrade required";
+            return;
+        }
+        self.launcher.reason = "Loading…";
+        self.start_background(
+            CATALOG.into(),
+            async move {
+                let result = link.catalog(agent).await;
+                Ok((link, result))
+            },
+            move |app, (link, result)| {
+                let Some(PickerKind::Workdir {
+                    agent: current,
+                    host: target,
+                    ..
+                }) = app.picker.as_ref().map(|a| &a.kind)
+                else {
+                    return;
+                };
+                if *current != agent || *target != host {
+                    return;
+                }
+                let owner = app.backend_for(&host).and_then(Backend::launch_tower);
+                if !owner.is_some_and(|l| std::sync::Arc::ptr_eq(&link, l)) {
+                    return;
+                }
+                match result {
+                    Ok(catalog) => {
+                        app.launcher.catalog = catalog;
+                        app.launcher.reason = "Unsupported";
+                    }
+                    Err(_) => app.launcher.reason = "Catalog unavailable",
+                }
+                if app.launcher.focus == Some(2) && app.launcher.catalog.models.is_empty() {
+                    app.focus_setting((!app.launcher.efforts().is_empty()).then_some(3));
+                }
+            },
+        );
+    }
+
+    pub(super) fn close_launcher(&mut self) {
+        self.operations.cancel_read(CATALOG);
+        self.operations.cancel_read(COMPLETE);
+        self.launcher = Launcher::default();
+    }
+
+    pub(super) fn clear_completions(&mut self) {
+        self.operations.cancel_read(COMPLETE);
+        self.launcher.matches.clear();
+    }
+    pub(super) fn search_changed(&mut self) {
+        self.workdir_generation = self.workdir_generation.wrapping_add(1);
+        self.clear_completions();
+        self.sync_workdir_picker_list();
+        let Some(active) = &self.picker else { return };
+        let PickerKind::Workdir { host, .. } = &active.kind else {
+            return;
+        };
+        let host = host.clone();
+        let query = active.picker.input.text().to_string();
+        self.launcher.searches.insert(host.clone(), query.clone());
+        if query.is_empty() {
+            return;
+        }
+        let prefix = canonicalize_typed_workdir(&query);
+        let remote = match self.backend_for(&host) {
+            Some(b @ Backend::Remote(r))
+                if b.conn_state().is_connected()
+                    && tokio::runtime::Handle::try_current().is_ok() =>
+            {
+                Some(r.clone())
+            }
+            Some(Backend::Local(_)) if self.persistence.is_none() => {
+                self.launcher.matches = self.host_complete_path(&host, &prefix);
+                self.sync_workdir_picker_list();
+                return;
+            }
+            Some(Backend::Local(_)) => None,
+            _ => return,
+        };
+        self.start_background(
+            COMPLETE.into(),
+            async move {
+                // Debounce edits before starting an SSH request or a blocking directory read.
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                let result = if let Some(r) = &remote {
+                    r.complete_workdir(prefix).await
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        cm_core::backend::LocalBackend::new().complete_path(&prefix)
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                };
+                Ok((remote, result))
+            },
+            move |app, (owner, result)| {
+                let Some(active) = &app.picker else { return };
+                let PickerKind::Workdir { host: target, .. } = &active.kind else {
+                    return;
+                };
+                if *target != host || active.picker.input.text() != query {
+                    return;
+                }
+                if let Some(owner) = owner {
+                    let Some(Backend::Remote(current)) = app.backend_for(&host) else {
+                        return;
+                    };
+                    if !std::sync::Arc::ptr_eq(current, &owner) {
+                        return;
+                    }
+                }
+                match result {
+                    Ok(matches) => {
+                        app.launcher.matches = matches;
+                        app.sync_workdir_picker_list();
+                    }
+                    Err(e) => {
+                        if let Some(a) = &mut app.picker {
+                            a.picker.set_error(format!("Completion failed: {e}"));
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn fill_directory(&mut self, parent: bool) {
+        let Some(active) = &mut self.picker else {
+            return;
+        };
+        let p = &mut active.picker;
+        let Some(path) = p
+            .filtered()
+            .get(p.cursor)
+            .and_then(|i| p.items[*i].payload.as_deref())
+        else {
+            return;
+        };
+        let path = path.trim_end_matches('/');
+        let text = if !parent {
+            format!("{path}/")
+        } else {
+            match path {
+                "" => "/",
+                "~" => "~",
+                _ => match path.rsplit_once('/') {
+                    Some(("", _)) => "/",
+                    Some((p, _)) => p,
+                    None => ".",
+                },
+            }
+            .to_string()
+        };
+        p.set_text(&text);
+        self.search_changed();
+    }
+    pub(super) fn select_harness(&mut self, next: AgentKind) {
+        let Some(active) = &mut self.picker else {
+            return;
+        };
+        let PickerKind::Workdir {
+            agent, worktree, ..
+        } = &mut active.kind
+        else {
+            return;
+        };
+        if *agent == next {
+            return;
+        }
+        *agent = next;
+        if !agent.capabilities().worktrees && worktree.take().is_some() {
+            active.picker.set_error("Worktree cleared for this harness");
+        }
+        self.refresh_catalog();
+    }
+
+    pub(super) fn enabled_harnesses(&self) -> Vec<AgentKind> {
+        self.agent_order
+            .iter()
+            .filter_map(|(a, on)| on.then_some(*a))
+            .collect()
+    }
+
+    fn choices(&self) -> [Vec<String>; 4] {
+        [
+            self.enabled_harnesses()
+                .iter()
+                .map(|a| a.label().to_string())
+                .collect(),
+            self.ordered_hosts().into_iter().map(|h| h.0).collect(),
+            if self.launcher.catalog.models.is_empty() {
+                vec![]
+            } else {
+                std::iter::once("Default".into())
+                    .chain(self.launcher.catalog.models.iter().map(|m| m.label.clone()))
+                    .collect()
+            },
+            if self.launcher.efforts().is_empty() {
+                vec![]
+            } else {
+                std::iter::once("Default".into())
+                    .chain(self.launcher.efforts().iter().cloned())
+                    .collect()
+            },
+        ]
+    }
+
+    fn per_line(&self, row: usize, choices: &[String]) -> usize {
+        use unicode_width::UnicodeWidthStr;
+        let longest = choices.iter().map(|s| s.width()).max().unwrap_or(1);
+        if self.launcher.width == 0 {
+            return KEYS.len();
+        }
+        let width = self.launcher.width.saturating_sub(21) as usize;
+        (width / (longest + if row == 0 { 7 } else { 4 })).clamp(1, KEYS.len())
+    }
+    fn per_page(&self, row: usize, choices: &[String]) -> usize {
+        (self.per_line(row, choices) * self.launcher.lines_per_row.max(1)).min(KEYS.len())
+    }
+
+    fn focus_setting(&mut self, row: Option<usize>) {
+        self.launcher.focus = row;
+        self.launcher.page = 0;
+        if let Some(a) = &mut self.picker {
+            a.picker.inactive_input = row.is_some();
+        }
+    }
+    pub(super) fn settings_key(&mut self, key: KeyEvent) {
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc) {
+            self.focus_setting(self.launcher.focus.is_none().then_some(0));
+            return;
+        }
+        if !key.modifiers.is_empty() {
+            return;
+        }
+        let KeyCode::Char(c) = key.code else { return };
+        let Some(row) = self.launcher.focus else {
+            return;
+        };
+        let choices = self.choices();
+        if let '1'..='4' = c {
+            self.focus_setting(Some((c as u8 - b'1') as usize));
+            return;
+        }
+        let size = self.per_page(row, &choices[row]);
+        let pages = choices[row].len().div_ceil(size).max(1);
+        match c {
+            '[' => self.launcher.page = self.launcher.page.saturating_sub(1),
+            ']' => self.launcher.page = (self.launcher.page + 1).min(pages - 1),
+            _ => {
+                let Some(index) = KEYS.find(c) else { return };
+                if index >= size {
+                    return;
+                }
+                let i = self.launcher.page * size + index;
+                let agents = self.enabled_harnesses();
+                let Some(active) = &mut self.picker else {
+                    return;
+                };
+                let PickerKind::Workdir { host, .. } = &mut active.kind else {
+                    return;
+                };
+                match row {
+                    0 => {
+                        let Some(next) = agents.get(i) else { return };
+                        self.select_harness(*next);
+                    }
+                    1 => {
+                        let Some(next) = choices[1].get(i) else {
+                            return;
+                        };
+                        if host.0 != *next {
+                            *host = HostId(next.clone());
+                            self.reseed_workdir_for_host();
+                        }
+                    }
+                    2 if i < choices[2].len() => {
+                        self.launcher.options.model = i
+                            .checked_sub(1)
+                            .map(|j| self.launcher.catalog.models[j].id.clone());
+                        if self
+                            .launcher
+                            .options
+                            .effort
+                            .as_ref()
+                            .is_some_and(|e| !self.launcher.efforts().contains(e))
+                        {
+                            self.launcher.options.effort = None;
+                            active.picker.set_error("Effort reset for this model");
+                        }
+                    }
+                    3 if i < choices[3].len() => {
+                        self.launcher.options.effort =
+                            i.checked_sub(1).map(|j| self.launcher.efforts()[j].clone());
+                    }
+                    _ => return,
+                }
+                let choices = self.choices();
+                self.workdir_generation = self.workdir_generation.wrapping_add(1);
+                self.focus_setting((row + 1..4).find(|r| {
+                    !choices[*r].is_empty() || (*r == 2 && self.operations.contains(CATALOG))
+                }));
+            }
+        }
+    }
+
+    pub(super) fn draw_launcher(&mut self, frame: &mut Frame, area: Rect) {
+        let [search, settings] = if area.width >= 116 {
+            Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(area)
+        } else {
+            Layout::vertical([
+                Constraint::Min(4),
+                Constraint::Length(if area.height >= 18 { 11 } else { 7 }),
+            ])
+            .areas(area)
+        };
+        let choices = self.choices();
+        let Some(active) = &self.picker else { return };
+        let PickerKind::Workdir {
+            agent,
+            host,
+            worktree,
+            ..
+        } = &active.kind
+        else {
+            return;
+        };
+        active.picker.draw(frame, search);
+        clear_overlay(frame, settings);
+        let accent = Style::default()
+            .fg(crate::config::get().colors.ui.title_fg)
+            .bold();
+        let dim = Style::default().dim();
+        let border = Block::default().borders(Borders::ALL).title(format!(
+            " {} · {} · {} ",
+            if self.launcher.focus.is_some() {
+                "Settings"
+            } else {
+                "Tab settings"
+            },
+            agent.label(),
+            host.0
+        ));
+        let body = border.inner(settings);
+        frame.render_widget(border, settings);
+        let lines_per_row = (body.height.saturating_sub(1) as usize / 4).clamp(1, 3);
+        if body.width != self.launcher.width || self.launcher.lines_per_row != lines_per_row {
+            self.launcher.lines_per_row = lines_per_row;
+            self.launcher.page = 0;
+        }
+        self.launcher.width = body.width;
+        let agents = self.enabled_harnesses();
+        let selected = [
+            agents.iter().position(|a| a == agent),
+            choices[1].iter().position(|h| h == &host.0),
+            Some(self.launcher.model().map_or(0, |i| i + 1)),
+            Some(
+                self.launcher
+                    .options
+                    .effort
+                    .as_ref()
+                    .and_then(|v| self.launcher.efforts().iter().position(|e| e == v))
+                    .map_or(0, |i| i + 1),
+            ),
+        ];
+        let mut lines = Vec::new();
+        for (r, label) in ["Harness", "Host", "Model", "Effort"].iter().enumerate() {
+            let focused = self.launcher.focus == Some(r);
+            let mut line = Line::from(Span::styled(
+                format!("{}{} {label:<8} ", if focused { "›" } else { " " }, r + 1),
+                if focused { accent.reversed() } else { accent },
+            ));
+            let options = &choices[r];
+            let per_line = self.per_line(r, options);
+            let size = self.per_page(r, options);
+            let pages = options.len().div_ceil(size);
+            let selected_idx = selected[r];
+            let page = if focused {
+                self.launcher.page.min(pages.saturating_sub(1))
+            } else {
+                selected_idx.unwrap_or(0) / size
+            };
+            if options.is_empty() {
+                line.push_span(Span::styled(
+                    format!("Default · {}", self.launcher.reason),
+                    dim,
+                ));
+            } else {
+                if pages > 1 {
+                    line.push_span(Span::styled(format!("[{}/{}] ", page + 1, pages), dim));
+                }
+                for (j, value) in options.iter().enumerate().skip(page * size).take(size) {
+                    if j % size != 0 && (j % size).is_multiple_of(per_line) {
+                        lines.push(line);
+                        line = Line::raw("            ");
+                    }
+                    line.push_span(Span::styled(
+                        format!(" {} ", KEYS.as_bytes()[j % size] as char),
+                        dim,
+                    ));
+                    let style = if Some(j) == selected_idx {
+                        accent.reversed()
+                    } else {
+                        Style::default()
+                    };
+                    if r == 0 && crate::config::get().ui.table.agent_logos {
+                        let graphics = self.logo.caps.is_some_and(|size| size.w > 0 && size.h > 0);
+                        line.push_span(super::agent_logos::launcher_icon(agents[j], graphics));
+                        line.push_span(" ");
+                    }
+                    let available = (body.width as usize).saturating_sub(line.width());
+                    line.push_span(Span::styled(truncate_str(value, available), style));
+                }
+            }
+            lines.push(line);
+        }
+        let name = match worktree {
+            Some(w) if w.naming => format!("{}▏ Enter done  Esc cancel", w.name.text()),
+            Some(w) if w.name.text().is_empty() => "auto-named".into(),
+            Some(w) => w.name.text().into(),
+            None if agent.capabilities().worktrees => "Off".into(),
+            None => "Unavailable".into(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("   Worktree ", accent),
+            Span::raw(name),
+            Span::styled(
+                if agent.capabilities().worktrees {
+                    "  Ctrl-g"
+                } else {
+                    ""
+                },
+                dim,
+            ),
+        ]));
+        if let Some(r) = self.launcher.focus
+            && let Some(i) = selected[r]
+            && let Some(value) = choices[r].get(i)
+            && i / self.per_page(r, &choices[r]) != self.launcher.page
+            && settings.height > 1
+        {
+            frame.render_widget(
+                Line::styled(format!(" Selected: {value} "), accent),
+                Rect::new(settings.x + 1, settings.bottom() - 1, body.width, 1),
+            );
+        }
+        frame.render_widget(Paragraph::new(lines), body);
+    }
+}

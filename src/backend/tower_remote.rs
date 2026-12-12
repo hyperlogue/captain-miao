@@ -21,6 +21,29 @@
 //! host readiness and reconnect events. Pooled localhost and SSH hosts using
 //! the legacy backend can also follow an existing Tower alongside their pool.
 
+pub(crate) const LAUNCH_OPTIONS: &str = "session.launch-options.v1";
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Overrides {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct Catalog {
+    pub models: Vec<Model>,
+    #[serde(default)]
+    pub default_efforts: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct Model {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+}
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -448,12 +471,32 @@ impl TowerLink {
     /// Reserve a session for `spec`; it starts when its window attaches, so
     /// the agent meets the real terminal.
     pub(crate) async fn open(&self, spec: OpenSpec) -> anyhow::Result<LaunchPlan> {
-        self.reserve(&spec)
+        self.open_with_options(spec, Overrides::default()).await
+    }
+
+    pub(crate) async fn catalog(&self, agent: crate::agent::AgentKind) -> anyhow::Result<Catalog> {
+        let harness = crate::tower::harness(agent)
+            .ok_or_else(|| anyhow::anyhow!(crate::agent::UNKNOWN_AGENT_REFUSAL))?;
+        let mut params = serde_json::json!({"harness":harness.id()});
+        if harness == tower_agents::Harness::Codex {
+            params["mode"] = "app-server".into();
+        }
+        Ok(serde_json::from_value(
+            self.request("session.launch_options", params).await?,
+        )?)
+    }
+
+    pub(crate) async fn open_with_options(
+        &self,
+        spec: OpenSpec,
+        options: Overrides,
+    ) -> anyhow::Result<LaunchPlan> {
+        self.reserve(&spec, options)
             .await
             .map_err(|e| anyhow::anyhow!("Tower on {}: {e}", self.host))
     }
 
-    async fn reserve(&self, spec: &OpenSpec) -> Result<LaunchPlan, Failure> {
+    async fn reserve(&self, spec: &OpenSpec, options: Overrides) -> Result<LaunchPlan, Failure> {
         self.ready().await.map_err(Failure::unreachable)?;
         let harness = crate::tower::harness(spec.agent)
             .ok_or_else(|| Failure::other(crate::agent::UNKNOWN_AGENT_REFUSAL))?;
@@ -476,6 +519,12 @@ impl TowerLink {
         if harness == tower_agents::Harness::Codex {
             params["mode"] = "app-server".into();
         }
+        if let Some(model) = options.model {
+            params["model"] = model.into();
+        }
+        if let Some(effort) = options.effort {
+            params["effort"] = effort.into();
+        }
         let opened = self.rpc("session.open", params).await?;
         tracing::debug!(
             elapsed_us = start.elapsed().as_micros() as u64,
@@ -497,7 +546,7 @@ impl TowerLink {
     }
 
     pub(super) async fn resume(&self, spec: OpenSpec) -> anyhow::Result<ResumePlan> {
-        let failure = match self.reserve(&spec).await {
+        let failure = match self.reserve(&spec, Overrides::default()).await {
             Ok(plan) => return Ok(ResumePlan::Open(plan)),
             Err(failure) => failure,
         };
@@ -650,6 +699,14 @@ impl TowerLink {
                 Err(failure) => return Err(failure),
             };
             let required = match method {
+                "session.launch_options" => Some(LAUNCH_OPTIONS),
+                // Check the actual connection on every attempt. An older daemon
+                // would otherwise ignore unknown fields after a reconnect.
+                "session.open"
+                    if params.get("model").is_some() || params.get("effort").is_some() =>
+                {
+                    Some(LAUNCH_OPTIONS)
+                }
                 "host.recent_dirs" | "host.record_recent_dir" | "host.forget_recent_dir" => {
                     Some(tower_protocol::HOST_RECENT_DIRS_CAPABILITY)
                 }
@@ -2303,6 +2360,47 @@ esac
             "{}",
             std::fs::read_to_string(home.join("ssh.log")).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn launch_overrides_require_a_capable_connection_and_use_catalog_ids() {
+        use serde_json::json;
+        let agent = crate::agent::AgentKind::Codex;
+        let spec = || OpenSpec {
+            agent,
+            cwd: "~/src".into(),
+            resume: None,
+            worktree: None,
+        };
+        let options = Overrides {
+            model: Some("model-1".into()),
+            effort: Some("high".into()),
+        };
+        let legacy = MockTower::start(vec![], vec![], &[]);
+        assert!(
+            legacy
+                .link()
+                .open_with_options(spec(), options.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(legacy.calls("session.open"), 0);
+        let tower = MockTower::start(vec![], vec![], &[]);
+        tower.replies.lock().unwrap().extend([
+            ("hello",json!({"result":{"protocol_version":tower_protocol::PROTOCOL_VERSION,"capabilities":[LAUNCH_OPTIONS]}})),
+            ("session.launch_options",json!({"result":{"models":[{"id":"model-1","label":"Example","efforts":["high"]}]}})),
+        ]);
+        let link = tower.link();
+        let catalog = link.catalog(agent).await.unwrap();
+        assert_eq!(catalog.models[0].id, "model-1");
+        link.open_with_options(spec(), options).await.unwrap();
+        let calls = tower.calls.lock().unwrap();
+        let params =
+            |method: &str| &calls.iter().find(|c| c["method"] == method).unwrap()["params"];
+        assert_eq!(params("session.launch_options")["mode"], "app-server");
+        let opened = params("session.open");
+        assert_eq!(opened["model"], "model-1");
+        assert_eq!(opened["effort"], "high");
     }
 
     #[tokio::test]

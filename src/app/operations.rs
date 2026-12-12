@@ -33,6 +33,14 @@ impl Drop for Operations {
 }
 
 impl Operations {
+    /// Superseded, silent reads have no notification to dismiss.
+    pub(super) fn cancel_read(&mut self, key: &str) {
+        if let Some(pending) = self.pending.remove(key) {
+            debug_assert!(pending.notice.is_none());
+            pending.task.abort();
+        }
+    }
+
     pub(super) fn contains(&self, key: &str) -> bool {
         self.pending.contains_key(key)
     }

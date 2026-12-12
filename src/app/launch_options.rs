@@ -1,11 +1,5 @@
-//! Direct agent and host choices over the directory and resume pickers.
-//!
-//! Choices stay in a draft until Enter applies them or Ctrl-o launches. Capture
-//! the highlighted directory or conversation on open so background list updates
-//! cannot change that target. A resume must still match its original host and
-//! agent; otherwise Ctrl-o applies the filters and returns to session selection.
-//! Key assignments snapshot preference order, with ten hosts per page and fixed
-//! agent keys throughout. Only resume offers All (0).
+//! Resume filters. Ctrl-o can resume the captured conversation only while
+//! it matches both the current host and the selected harness.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -34,9 +28,7 @@ pub(super) struct LaunchOptions {
     hosts: Vec<HostId>,
     agent: Option<AgentKind>,
     host: HostId,
-    cwd: String,
-    worktree: Option<String>,
-    resume: Option<ResumeSelection>,
+    resume: ResumeSelection,
     page: usize,
     scroll: usize,
     reveal: Option<usize>,
@@ -56,16 +48,14 @@ impl LaunchOptions {
     }
 
     fn resumable_selection(&self) -> Option<&ResumeCandidate> {
-        let selected = self.resume.as_ref()?;
+        let selected = &self.resume;
         selected.candidate.as_ref().filter(|candidate| {
             selected.host == self.host && self.agent.is_none_or(|agent| agent == candidate.agent)
         })
     }
 
     pub(super) fn action_label(&self) -> &'static str {
-        if self.resume.is_none() {
-            "launch"
-        } else if self.resumable_selection().is_some() {
+        if self.resumable_selection().is_some() {
             "resume"
         } else {
             "apply filters"
@@ -86,11 +76,7 @@ impl LaunchOptions {
         ))
         .wrap(Wrap { trim: false });
         let controls_height = controls.line_count(width.saturating_sub(4)) as u16;
-        let height = (17
-            + controls_height
-            + u16::from(self.error.is_some())
-            + u16::from(self.worktree.is_some()))
-        .min(area.height);
+        let height = (17 + controls_height + u16::from(self.error.is_some())).min(area.height);
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
@@ -118,23 +104,13 @@ impl LaunchOptions {
         ])
         .areas(inner);
         let [summary, columns] = Layout::vertical([
-            Constraint::Length(
-                (3 + u16::from(self.worktree.is_some())).min(body.height.saturating_sub(2)),
-            ),
+            Constraint::Length(3u16.min(body.height.saturating_sub(2))),
             Constraint::Min(2),
         ])
         .areas(body);
-        let cwd = if self.cwd.is_empty() {
-            "(choose a directory)"
-        } else {
-            &self.cwd
-        };
-        let mut lines = vec![
+        let lines = vec![
             Line::raw(truncate_str(
-                &self.resume.as_ref().map_or_else(
-                    || format!("Directory: {cwd}"),
-                    |resume| format!("Session: {}", resume.title),
-                ),
+                &format!("Session: {}", self.resume.title),
                 summary.width as usize,
             )),
             Line::styled(
@@ -149,18 +125,6 @@ impl LaunchOptions {
                 heading,
             ),
         ];
-        if let Some(name) = &self.worktree {
-            lines.push(Line::styled(
-                truncate_str(
-                    &format!(
-                        "Worktree: {}",
-                        if name.is_empty() { "auto-named" } else { name }
-                    ),
-                    summary.width as usize,
-                ),
-                dim,
-            ));
-        }
         frame.render_widget(Paragraph::new(lines), summary);
 
         let [agents, _, hosts] = Layout::horizontal([
@@ -172,8 +136,7 @@ impl LaunchOptions {
         let visible = columns.height.saturating_sub(1) as usize;
         let host_start = self.page * PAGE_SIZE;
         let host_end = (host_start + PAGE_SIZE).min(self.hosts.len());
-        let rows =
-            (self.agents.len() + usize::from(self.resume.is_some())).max(host_end - host_start);
+        let rows = (self.agents.len() + 1).max(host_end - host_start);
         if let Some(row) = self.reveal.take() {
             if row < self.scroll {
                 self.scroll = row;
@@ -200,9 +163,7 @@ impl LaunchOptions {
             .zip(&self.agents)
             .map(|(key, agent)| entry(key, agent.label(), Some(*agent) == self.agent, agents.width))
             .collect();
-        if self.resume.is_some() {
-            agent_rows.insert(0, entry('0', "All", self.agent.is_none(), agents.width));
-        }
+        agent_rows.insert(0, entry('0', "All", self.agent.is_none(), agents.width));
         let host_rows: Vec<_> = HOST_KEYS
             .chars()
             .zip(&self.hosts[host_start..host_end])
@@ -253,41 +214,24 @@ impl App {
         let Some(active) = &self.picker else {
             return;
         };
-        let (agent, host, cwd, worktree, resume) = match &active.kind {
-            PickerKind::Workdir {
-                agent,
-                host,
-                worktree,
-                ..
-            } => (
-                Some(*agent),
-                host.clone(),
-                self.selected_workdir(),
-                worktree.as_ref().map(|arm| arm.requested_name()),
-                None,
-            ),
-            PickerKind::Resume {
-                host, agent_filter, ..
-            } => {
-                let candidate = self.selected_resume().map(|(_, candidate)| candidate);
-                let title = candidate.as_ref().map_or_else(
-                    || "(choose a session)".into(),
-                    |candidate| self.resume_candidate_item(host, candidate).primary,
-                );
-                (
-                    *agent_filter,
-                    host.clone(),
-                    String::new(),
-                    None,
-                    Some(ResumeSelection {
-                        host: host.clone(),
-                        candidate,
-                        title,
-                    }),
-                )
-            }
-            _ => return,
+        let PickerKind::Resume {
+            host, agent_filter, ..
+        } = &active.kind
+        else {
+            return;
         };
+        let agent = *agent_filter;
+        let candidate = self.selected_resume().map(|(_, candidate)| candidate);
+        let title = candidate.as_ref().map_or_else(
+            || "(choose a session)".into(),
+            |candidate| self.resume_candidate_item(host, candidate).primary,
+        );
+        let resume = ResumeSelection {
+            host: host.clone(),
+            candidate,
+            title,
+        };
+        let host = host.clone();
         let hosts = self.ordered_hosts();
         let position = hosts
             .iter()
@@ -302,8 +246,6 @@ impl App {
             hosts,
             agent,
             host,
-            cwd,
-            worktree,
             resume,
             page: position / PAGE_SIZE,
             scroll: 0,
@@ -318,61 +260,21 @@ impl App {
         }
         let mut options = self.launch_options.take()?;
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o') {
-            if options.resume.is_some() {
-                if let Some(candidate) = options.resumable_selection().cloned() {
-                    if let Some(action) = self.resume_action(options.host.clone(), candidate) {
-                        self.picker = None;
-                        self.input_mode = InputMode::Normal;
-                        return Some(action);
-                    }
-                    options.error = self.status_msg.clone();
-                    self.launch_options = Some(options);
-                    return None;
+            if let Some(candidate) = options.resumable_selection().cloned() {
+                if let Some(action) = self.resume_action(options.host.clone(), candidate) {
+                    self.picker = None;
+                    self.input_mode = InputMode::Normal;
+                    return Some(action);
                 }
-                return self.apply_resume_options(&options);
+                options.error = self.status_msg.clone();
+                self.launch_options = Some(options);
+                return None;
             }
-            match self.launch_workdir(
-                options.agent?,
-                options.host.clone(),
-                options.cwd.clone(),
-                options.worktree.clone(),
-            ) {
-                Ok(action) => return Some(action),
-                Err(error) => options.error = Some(error),
-            }
+            return self.apply_resume_options(&options);
         } else if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Esc => return None,
-                KeyCode::Enter => {
-                    if options.resume.is_some() {
-                        return self.apply_resume_options(&options);
-                    }
-                    if let Some(active) = self.picker.as_mut()
-                        && let PickerKind::Workdir {
-                            agent,
-                            host,
-                            worktree,
-                            pinned,
-                            ..
-                        } = &mut active.kind
-                    {
-                        let host_changed = *host != options.host;
-                        *agent = options.agent?;
-                        *host = options.host;
-                        if options.worktree.is_none() {
-                            *worktree = None;
-                        }
-                        active.picker.error = None;
-                        if host_changed {
-                            if !options.cwd.is_empty() {
-                                *pinned = Some(options.cwd);
-                            }
-                            self.reseed_workdir_for_host();
-                        }
-                        self.refresh_picker_status_bar();
-                    }
-                    return None;
-                }
+                KeyCode::Enter => return self.apply_resume_options(&options),
                 KeyCode::Char('[') => {
                     options.page = options.page.saturating_sub(1);
                     options.scroll = 0;
@@ -385,7 +287,7 @@ impl App {
                 }
                 KeyCode::Up => options.scroll = options.scroll.saturating_sub(1),
                 KeyCode::Down => options.scroll = (options.scroll + 1).min(PAGE_SIZE - 1),
-                KeyCode::Char('0') if options.resume.is_some() => {
+                KeyCode::Char('0') => {
                     options.agent = None;
                     options.reveal = Some(0);
                     options.error = None;
@@ -395,10 +297,7 @@ impl App {
                         && let Some(agent) = options.agents.get(i)
                     {
                         options.agent = Some(*agent);
-                        if !agent.capabilities().worktrees {
-                            options.worktree = None;
-                        }
-                        options.reveal = Some(i + usize::from(options.resume.is_some()));
+                        options.reveal = Some(i + 1);
                         options.error = None;
                     }
                     if let Some(i) = HOST_KEYS.chars().position(|key| key == c)

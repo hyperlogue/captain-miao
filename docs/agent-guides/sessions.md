@@ -143,7 +143,7 @@ owns the local side and the record-to-row mapping both sides use;
 - On SSH Tower hosts, run filesystem completion and pre-launch directory checks
   over the shared SSH connection. Tower validates the cwd again on session open.
   Tower hosts advertising `host.recent-dirs.v1` also supply shared launch history.
-  A picker with no history still accepts typed paths and Tab completion.
+  A picker with no history still accepts typed paths and live directory suggestions.
   Use Tower’s host APIs for metrics and Git. Changing host backends invalidates
   cached directories and resume history.
 - A remote Tower row is keyed by a hash of its Tower id with the high bit

@@ -403,6 +403,7 @@ impl App {
             Command::NewSession => {
                 match self.selected_cwd() {
                     Some(cwd) => Some(Action::NewSessionSplit {
+                        options: Default::default(),
                         agent: self
                             .launches
                             .selected()
@@ -417,7 +418,7 @@ impl App {
                         host: self.selected_host().cloned().unwrap_or_else(HostId::local),
                         // `o` is the no-questions path — same cwd, straight to a
                         // window. Isolation is a decision, so it lives on `O`'s
-                        // picker (`Ctrl-w`) where it can be seen before Enter.
+                        // picker (`Ctrl-g`) where it can be seen before Enter.
                         worktree: None,
                     }),
                     None => {
@@ -904,6 +905,7 @@ impl App {
             )
         {
             return Ok(Action::ValidateWorkdir {
+                options: self.launcher.options.clone(),
                 agent,
                 host,
                 cwd,
@@ -916,9 +918,11 @@ impl App {
 
         self.picker = None;
         self.launch_options = None;
-        self.workdir_completion = None;
+        let options = std::mem::take(&mut self.launcher.options);
+        self.close_launcher();
         self.input_mode = InputMode::Normal;
         Ok(Action::NewSessionSplit {
+            options,
             agent,
             cwd,
             host,
@@ -960,8 +964,7 @@ impl App {
     // =============================================================================
 
     fn handle_picker_key(&mut self, key: KeyEvent) -> Option<Action> {
-        // A held key must not open the selector and immediately launch, or
-        // keep its choices and then submit the underlying directory picker.
+        // Held keys must not submit across a focus or overlay transition.
         if key.kind != KeyEventKind::Press
             && (key.code == KeyCode::Enter
                 || (key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL))
@@ -990,24 +993,51 @@ impl App {
             match key.code {
                 KeyCode::Enter => {
                     arm.naming = false;
-                    self.refresh_picker_status_bar();
+                    active.picker.inactive_input = false;
                 }
                 KeyCode::Esc => {
                     if let PickerKind::Workdir { worktree, .. } = &mut active.kind {
                         *worktree = None;
+                        active.picker.inactive_input = false;
                     }
-                    self.refresh_picker_status_bar();
                 }
                 _ => {
                     arm.name.handle_key(key);
-                    self.refresh_picker_status_bar();
                 }
             }
             return None;
         }
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o') {
-            self.open_launch_options();
+            if matches!(active.kind, PickerKind::Workdir { .. }) {
+                active
+                    .picker
+                    .set_error("Tab switches between search and launch settings");
+            } else {
+                self.open_launch_options();
+            }
             return None;
+        }
+        if matches!(active.kind, PickerKind::Workdir { .. }) {
+            if self.launcher.focus.is_some() || matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            {
+                if key.kind != KeyEventKind::Press {
+                    return None;
+                }
+                if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                    return self.submit_workdir();
+                }
+                self.settings_key(key);
+                return None;
+            }
+            let parent = key.code == KeyCode::Char('l') && key.modifiers == KeyModifiers::CONTROL;
+            if parent
+                || (key.code == KeyCode::Right
+                    && key.modifiers.is_empty()
+                    && active.picker.input.cursor() == active.picker.input.text().len())
+            {
+                self.fill_directory(parent);
+                return None;
+            }
         }
         // Ctrl-D in the workdir picker forgets the highlighted recent cwd.
         // Intercept before the picker forwards it to TextInput as readline
@@ -1019,35 +1049,13 @@ impl App {
             self.delete_selected_recent_cwd_in_picker();
             return None;
         }
-        // Ctrl-T in the workdir picker cycles the backend this launch will use
-        // — a per-launch override of the prefs default — and updates the
-        // popup's status line in place. (Not Ctrl-A: that's readline
-        // beginning-of-line for the path input.)
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('t'))
-            && let PickerKind::Workdir {
-                agent, worktree, ..
-            } = &mut active.kind
+        if key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char('t')
+            && let PickerKind::Workdir { agent, .. } = &active.kind
         {
-            // Preferences own both inclusion and order. Local PATH detection
-            // can miss enabled agents, especially when launching on a remote host.
-            let enabled: Vec<AgentKind> = self
-                .agent_order
-                .iter()
-                .filter(|(_, on)| *on)
-                .map(|(a, _)| *a)
-                .collect();
-            *agent = cycle_agent(*agent, &enabled);
-            // Switching onto an agent without worktrees disarms the request
-            // rather than holding it: it would be dropped at launch, and the
-            // footer hides it, so it would sit invisibly armed and then reappear
-            // on a switch back — a launch nobody asked for.
-            if !agent.capabilities().worktrees {
-                *worktree = None;
-            }
-            // The popup's own status line carries the chosen agent (§9), so it
-            // has to be rebuilt with it.
-            self.refresh_picker_status_bar();
+            let current = *agent;
+            let next = cycle_agent(current, &self.enabled_harnesses());
+            self.select_harness(next);
             return None;
         }
         // Ctrl-G in the workdir picker arms an isolated **g**it worktree for
@@ -1078,6 +1086,8 @@ impl App {
             // no separate key to reach the name, and no way to arm without
             // being shown that naming was an option. Pressing it while already
             // armed disarms.
+            self.workdir_generation = self.workdir_generation.wrapping_add(1);
+            active.picker.inactive_input = worktree.is_none();
             *worktree = match worktree.take() {
                 Some(_) => None,
                 None => Some(super::WorktreeArm {
@@ -1085,7 +1095,7 @@ impl App {
                     ..Default::default()
                 }),
             };
-            self.refresh_picker_status_bar();
+
             return None;
         }
         // Ctrl-H in the workdir picker cycles the host this launch opens on —
@@ -1099,10 +1109,14 @@ impl App {
         {
             let hosts = host_cycle.as_ref()?;
             let cur = hosts.iter().position(|h| h == host).unwrap_or(0);
-            *host = hosts[(cur + 1) % hosts.len()].clone();
+            let next = &hosts[(cur + 1) % hosts.len()];
+            if host == next {
+                return None;
+            }
+            *host = next.clone();
             // Drop the `active` borrow before the reseed (it re-borrows self).
             self.reseed_workdir_for_host();
-            self.refresh_picker_status_bar();
+
             return None;
         }
         // The same `Ctrl-h` in the *resume* picker re-scopes it to the next
@@ -1124,6 +1138,7 @@ impl App {
                 // A move is the user naming a directory, so the workdir picker
                 // re-pins to it — that pin is what a later `Ctrl-h` restores.
                 if workdir {
+                    self.workdir_generation = self.workdir_generation.wrapping_add(1);
                     self.repin_workdir_from_cursor();
                 }
                 None
@@ -1135,7 +1150,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|a| a.picker.input.text() != before)
                 {
-                    self.sync_workdir_picker_list();
+                    self.search_changed();
                 }
                 None
             }
@@ -1145,16 +1160,12 @@ impl App {
                 // back into the still-open directory editor; every other picker
                 // returns to Normal.
                 let active = self.picker.take().expect("picker was Some just above");
-                self.workdir_completion = None;
+                self.close_launcher();
                 self.input_mode = match active.kind {
                     PickerKind::Emoji => InputMode::DirEdit,
                     PickerKind::HostEmoji => InputMode::HostEdit,
                     _ => InputMode::Normal,
                 };
-                None
-            }
-            PickerEvent::TabComplete => {
-                self.complete_workdir_in_picker();
                 None
             }
             PickerEvent::Submit(idx) => {
@@ -1169,7 +1180,7 @@ impl App {
                 }
                 // Take the picker out before calling `&self` methods below.
                 let active = self.picker.take().expect("picker was Some just above");
-                self.workdir_completion = None;
+                self.close_launcher();
                 self.input_mode = InputMode::Normal;
                 match active.kind {
                     PickerKind::MoveTab { window_id, tabs } => {
@@ -1252,7 +1263,7 @@ impl App {
                     return self.submit_workdir();
                 }
                 self.picker = None;
-                self.workdir_completion = None;
+                self.close_launcher();
                 self.input_mode = InputMode::Normal;
                 None
             }

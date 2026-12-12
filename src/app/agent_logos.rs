@@ -5,7 +5,7 @@
 //! their exact cells. Both cells must survive, so a partially covered logo stays
 //! hidden. Markers never reach the terminal. This lets ratatui own column
 //! widths, scrolling and occlusion without a second copy of its layout algorithm.
-//! Only this module emits these markers, and collection is confined to the table.
+//! Only this module emits these markers, and collection includes the launcher when open.
 //!
 //! Graphics are flushed after the text frame. Images are shared by harness and
 //! dim state; placements are reconciled on every draw and freed on teardown.
@@ -50,6 +50,30 @@ const MARKERS: [&str; 9] = [
 
 /// Both image cells are blank by the time ratatui flushes its frame.
 pub(super) fn cell(agent: AgentKind) -> Cell<'static> {
+    Cell::from(span(agent))
+}
+
+/// Text-only terminals still give each launcher option a distinct mark.
+pub(super) fn launcher_icon(agent: AgentKind, graphics: bool) -> ratatui::text::Span<'static> {
+    if graphics {
+        return span(agent);
+    }
+    match agent {
+        AgentKind::Claude => "✳",
+        AgentKind::Codex => "⬡",
+        AgentKind::Pi => "π",
+        AgentKind::Grok => "𝕏",
+        AgentKind::Kimi => "K",
+        AgentKind::Reasonix => "R",
+        AgentKind::Antigravity => "△",
+        AgentKind::OpenCode => "▣",
+        AgentKind::Omp => "Ω",
+        AgentKind::Unknown => "?",
+    }
+    .into()
+}
+
+fn span(agent: AgentKind) -> ratatui::text::Span<'static> {
     let marker = match agent {
         AgentKind::Claude => MARKERS[0],
         AgentKind::Codex => MARKERS[1],
@@ -60,11 +84,11 @@ pub(super) fn cell(agent: AgentKind) -> Cell<'static> {
         AgentKind::Antigravity => MARKERS[6],
         AgentKind::Omp => MARKERS[7],
         AgentKind::Grok => MARKERS[8],
-        AgentKind::Unknown => return Cell::from("?"),
+        AgentKind::Unknown => return "?".into(),
     };
     // The tag prevents a matching private-use character in a user title from
     // being interpreted as one of our placeholders.
-    Cell::from(format!("{marker}{END_MARKER}"))
+    ratatui::text::Span::raw(format!("{marker}{END_MARKER}"))
         .style(Style::default().add_modifier(Modifier::HIDDEN))
 }
 

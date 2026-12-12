@@ -1039,7 +1039,9 @@ fn o_inherits_focused_session_host_directory_and_agent() {
                     cwd,
                     agent: actual_agent,
                     worktree,
+                    options,
                 }) => {
+                    assert_eq!(options, Default::default());
                     assert_eq!(actual_host, host);
                     assert_eq!(cwd, "/work/myproj");
                     assert_eq!(actual_agent, agent);
@@ -2489,13 +2491,13 @@ fn workdir_picker_ctrl_t_overrides_backend_for_this_launch() {
     // the popup's own settings line.
     d.press(KeyCode::Char('O'));
     assert_eq!(d.app.input_mode, InputMode::Picker);
-    assert!(d.render().contains("Agent Claude"));
+    assert!(d.render().contains("· Claude ·"));
 
     // Ctrl-t flips the backend for this launch only — the settings line
     // follows, the persistent default does not.
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-    assert!(d.render().contains("Agent Codex"));
+    assert!(d.render().contains("· Codex ·"));
     assert_eq!(d.app.new_session_agent, AgentKind::Claude);
 
     // Submitting a free-form path launches with the overridden backend.
@@ -2572,7 +2574,7 @@ fn workdir_picker_ctrl_t_cycles_every_enabled_agent_in_order() {
                 panic!("expected the workdir picker");
             };
             assert_eq!(agent, expected, "Ctrl-T skipped an enabled agent");
-            assert!(d.render().contains(&format!("Agent {}", expected.label())));
+            assert!(d.render().contains(&format!("· {} ·", expected.label())));
             assert_eq!(d.app.new_session_agent, enabled[0]);
         }
     }
@@ -2652,7 +2654,7 @@ fn workdir_picker_ctrl_g_arms_a_worktree_for_this_launch() {
     assert_eq!(d.app.input_mode, InputMode::Picker);
     let out = d.render();
     assert!(out.contains("Ctrl-g"), "footer should offer the key: {out}");
-    assert!(!out.contains("Worktree"), "off by default: {out}");
+    assert!(out.contains("Worktree Off"), "off by default: {out}");
 
     // Ctrl-w is readline delete-previous-word on the path input — which is why
     // the toggle isn't spelled with the obvious mnemonic. Pinned here as well
@@ -2712,7 +2714,7 @@ fn workdir_picker_names_the_worktree() {
     let out = d.render();
     assert!(out.contains("feature-auth"), "{out}");
     assert!(
-        out.contains("Agent Claude"),
+        out.contains("· Claude ·"),
         "Ctrl-t must not switch agent mid-name: {out}"
     );
 
@@ -2742,7 +2744,7 @@ fn workdir_picker_esc_while_naming_disarms_the_worktree() {
     d.press(KeyCode::Esc);
     assert_eq!(d.app.input_mode, InputMode::Picker, "picker stays open");
     let out = d.render();
-    assert!(!out.contains("Worktree"), "disarmed: {out}");
+    assert!(out.contains("Worktree Off"), "disarmed: {out}");
 
     match d.press(KeyCode::Enter) {
         Some(Action::NewSessionSplit { worktree, .. }) => assert_eq!(worktree, None),
@@ -2766,8 +2768,11 @@ fn workdir_picker_hides_worktrees_for_an_agent_without_them() {
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
     let out = d.render();
-    assert!(out.contains("Agent Codex"));
-    assert!(!out.contains("Worktree"), "disarmed on switch: {out}");
+    assert!(out.contains("· Codex ·"));
+    assert!(
+        out.contains("Worktree Unavailable"),
+        "disarmed on switch: {out}"
+    );
     assert!(!out.contains("Ctrl-g"), "hint hidden for Codex: {out}");
 
     // And pressing it on Codex reports rather than silently doing nothing.
@@ -2800,14 +2805,14 @@ fn workdir_picker_defaults_to_local_host() {
     d.set_sessions(vec![session(1, "/home/test/a", SessionStatus::Idle)]);
 
     d.press(KeyCode::Char('O'));
-    assert!(d.render().contains("Agent Claude"));
+    assert!(d.render().contains("· Claude ·"));
     // With only the local host configured, Ctrl-h is a harmless no-op (no
-    // remote to cycle to) and the settings line names no host at all.
+    // remote to cycle to) and the host row stays on local.
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
     let out = d.render();
-    assert!(out.contains("Agent Claude"), "{out}");
-    assert!(!out.contains("Host"), "single host is left unsaid: {out}");
+    assert!(out.contains("· Claude ·"), "{out}");
+    assert!(out.contains("Host") && out.contains("local"), "{out}");
 
     for c in "/tmp/x".chars() {
         d.press(KeyCode::Char(c));
@@ -2819,21 +2824,11 @@ fn workdir_picker_defaults_to_local_host() {
 }
 
 #[test]
-fn the_workdir_picker_wears_a_bare_border() {
-    // No heading and no position counter: the settings line names the agent
-    // and host a launch would use, and the list says the rest. Both halves go
-    // together — a lone "(1 of 12)" counts something nothing on the border
-    // names.
+fn workdir_search_and_resume_have_distinct_titles() {
     let mut d = TestDashboard::new(120, 30);
     d.set_sessions(vec![session(1, "/home/test/a", SessionStatus::Idle)]);
     d.press(KeyCode::Char('O'));
-    let out = d.render();
-    assert!(!out.contains("New Claude Session"), "{out}");
-    assert!(!out.contains(" of 0)"), "no counter either: {out}");
-    assert!(out.contains("Agent Claude"), "settings line stays: {out}");
-
-    // Other pickers keep both — this is the workdir one opting out, not the
-    // title going away everywhere.
+    assert!(d.render().contains("Search directory (1 of 1)"));
     d.press(KeyCode::Esc);
     d.app
         .open_resume_picker(crate::state::HostId::local(), Vec::new());
@@ -3051,68 +3046,20 @@ fn resume_picker_scopes_ownership_to_the_agent_conversation_and_host() {
 /// path being typed are the three things that decide what Enter does, so they
 /// read as one block rather than being separated by a screen of list.
 #[test]
-fn the_workdir_picker_carries_its_agent_on_its_own_status_line() {
-    let mut d = TestDashboard::new(120, 20);
-    d.press(KeyCode::Char('O'));
-    let out = d.render();
-    let line_of = |needle: &str| {
-        out.lines()
-            .position(|l| l.contains(needle))
-            .unwrap_or_else(|| panic!("no {needle:?} line in the popup:\n{out}"))
-    };
-    let settings = line_of("Agent");
-    assert!(
-        out.lines().nth(settings).unwrap().contains("Claude"),
-        "{out}"
-    );
-    assert!(
-        settings < line_of("Type a path"),
-        "settings belong above the input:\n{out}"
-    );
-    // The value moved off the bottom bar; only the key label is left there.
-    let bar = out.lines().last().unwrap();
-    assert!(bar.contains("Ctrl-o"), "{bar}");
-    assert!(
-        !bar.contains("Claude"),
-        "the bar must not carry the value: {bar}"
-    );
-
-    // Keeping a selection rewrites that line, not the bar.
-    d.press_ctrl(KeyCode::Char('o'));
-    d.press(KeyCode::Char('w'));
-    d.press(KeyCode::Enter);
-    let out = d.render();
-    assert!(
-        out.lines()
-            .any(|l| l.contains("Agent") && l.contains("Codex")),
-        "status line should follow the selected agent:\n{out}"
-    );
-}
-
-/// The settings line and the path input are two different kinds of thing — one
-/// is toggled with chords, the other typed into — so a rule divides them. It
-/// spans the popup's full width and meets the side borders, which is what keeps
-/// it reading as part of the frame instead of a stray dash.
-#[test]
-fn a_rule_divides_the_pickers_settings_from_its_input() {
-    let mut d = TestDashboard::new(120, 20);
-    d.press(KeyCode::Char('O'));
-    let out = d.render();
-    let line_of = |needle: &str| {
-        out.lines()
-            .position(|l| l.contains(needle))
-            .unwrap_or_else(|| panic!("no {needle:?} line in the popup:\n{out}"))
-    };
-    let rule = line_of("\u{251c}");
-    assert!(
-        line_of("Agent") < rule && rule < line_of("Type a path"),
-        "the rule belongs between the settings and the input:\n{out}"
-    );
-    let row = out.lines().nth(rule).unwrap();
-    assert!(
-        row.contains("\u{2524}") && row.contains("\u{2500}\u{2500}"),
-        "the rule should run edge to edge with tees:\n{row}"
-    );
+fn launcher_reflows_without_hiding_controls() {
+    for width in [80, 120] {
+        let mut d = TestDashboard::new(width, 24);
+        d.press(KeyCode::Char('O'));
+        let out = d.render();
+        let row = |s: &str| {
+            out.lines()
+                .position(|l| l.contains(s))
+                .unwrap_or_else(|| panic!("{s}: {out}"))
+        };
+        assert_eq!(row("Type a path") == row("1 Harness"), width >= 116);
+        assert!(row("2 Host") < row("3 Model") && row("4 Effort") < row("Worktree"));
+        assert!(out.lines().last().unwrap().contains("Tab"));
+    }
 }
 
 /// A remote resume list is an ssh round trip, so the popup opens before it and
@@ -6903,13 +6850,9 @@ fn workdir_picker_starts_with_the_focused_sessions_agent_and_host() {
         assert!(matches!(&d.app.picker.as_ref().unwrap().kind,
             super::PickerKind::Workdir { agent: AgentKind::Codex, host: chosen, worktree: None, .. }
             if chosen == &host));
-        d.press_ctrl(KeyCode::Char('o'));
         let out = d.render();
-        assert!(
-            out.contains(&format!("Selected: Codex · {}", host.0)),
-            "{out}"
-        );
-        assert!(out.contains("Directory: ~/beta"), "{out}");
+        assert!(out.contains(&format!("· Codex · {}", host.0)), "{out}");
+        assert_eq!(out.matches("~/beta").count(), 1);
         assert_eq!(d.app.new_session_agent, AgentKind::Claude);
         assert_eq!(d.app.default_host_or_local(), HostId("cloud".into()));
     }
@@ -7314,47 +7257,28 @@ fn workdir_picker_navigation_overrides_literal_typed_path() {
 }
 
 #[test]
-fn tab_completion_cycles_through_matches() {
-    let test_root = std::env::temp_dir().join("captain-miao-test-completion");
-    let _ = std::fs::remove_dir_all(&test_root);
-    std::fs::create_dir_all(test_root.join("alpha")).unwrap();
-    std::fs::create_dir_all(test_root.join("apple")).unwrap();
-    std::fs::create_dir_all(test_root.join("apricot")).unwrap();
-    std::fs::create_dir_all(test_root.join("banana")).unwrap();
-
-    let mut d = TestDashboard::new(120, 15);
+fn directory_suggestions_follow_recents_and_right_descends() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["alpha", "apple", "apricot", "banana"] {
+        std::fs::create_dir(root.path().join(dir)).unwrap();
+    }
+    let prefix = root.path().display().to_string();
+    let mut d = TestDashboard::new(120, 24);
+    d.app.dir_exists = |p| std::path::Path::new(p).is_dir();
+    d.app.recent_cwds = vec![format!("{prefix}/apple")];
     d.press(KeyCode::Char('O'));
-    // Clear pre-seed and type "<test_root>/a".
-    d.app
-        .handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-    let prefix = format!("{}/a", test_root.display());
-    for c in prefix.chars() {
+    for c in format!("{prefix}/a").chars() {
         d.press(KeyCode::Char(c));
     }
-
-    // First Tab: completes to first match (alpha)
-    d.press(KeyCode::Tab);
-    assert!(
-        picker_input_text(&d.app).ends_with("alpha/"),
-        "got {:?}",
-        picker_input_text(&d.app)
-    );
-
-    // Second Tab: cycles to apple
-    d.press(KeyCode::Tab);
-    assert!(picker_input_text(&d.app).ends_with("apple/"));
-
-    // Third Tab: cycles to apricot
-    d.press(KeyCode::Tab);
-    assert!(picker_input_text(&d.app).ends_with("apricot/"));
-
-    // Fourth Tab: wraps around to alpha (all three share the "a" prefix, and
-    // since the current text no longer matches any candidate, we snap back to
-    // the first).
-    d.press(KeyCode::Tab);
-    assert!(picker_input_text(&d.app).ends_with("alpha/"));
-
-    let _ = std::fs::remove_dir_all(&test_root);
+    let paths = workdir_visible_paths(&d.app);
+    assert_eq!(paths.iter().filter(|s| s.ends_with("/apple")).count(), 1);
+    assert_eq!(paths[0], format!("{prefix}/apple"));
+    assert!(paths.iter().any(|s| s.ends_with("/apricot")));
+    assert!(!paths.iter().any(|s| s.ends_with("/banana")));
+    d.press(KeyCode::Right);
+    assert_eq!(picker_input_text(&d.app), format!("{prefix}/apple/"));
+    d.press_ctrl(KeyCode::Char('l'));
+    assert_eq!(picker_input_text(&d.app), prefix);
 }
 
 // =============================================================================

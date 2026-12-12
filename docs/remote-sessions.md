@@ -18,7 +18,7 @@ SSH hosts can select Tower in the Hosts panel while `TOWER_INTEGRATION=1` is
 set. For those hosts the dashboard connects directly to the Tower daemon over
 an SSH-forwarded Unix socket. Tower owns session lifecycle, resumable history,
 recent launch directories, host metrics and Git. Miao queries the filesystem
-for Tab completion and directory validation over the same SSH master. An
+for live directory suggestions and directory validation over the same SSH master. An
 unavailable Tower leaves the session backend disconnected. Changing the
 selection preserves existing workers in each pool.
 The diagram below describes hosts served by the built-in backend.

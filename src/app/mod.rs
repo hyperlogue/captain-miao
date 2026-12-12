@@ -43,6 +43,7 @@ mod keymap;
 mod keys;
 mod launch;
 mod launch_options;
+mod launcher;
 mod logo;
 mod messages;
 mod notifications;
@@ -156,6 +157,7 @@ pub(super) enum SessionFlag {
 pub(super) enum Action {
     FocusWindow(WindowId),
     NewSessionSplit {
+        options: crate::backend::tower_remote::Overrides,
         agent: AgentKind,
         cwd: String,
         /// Host to open on (local unless chosen with `Ctrl-h` in the picker).
@@ -213,6 +215,7 @@ pub(super) enum Action {
     /// that cds into `cwd`. The tab is recorded in [`App::work_tabs`] so the
     /// next `w` on the same cwd switches back instead of spawning another.
     ValidateWorkdir {
+        options: crate::backend::tower_remote::Overrides,
         agent: AgentKind,
         host: HostId,
         cwd: String,
@@ -397,13 +400,13 @@ pub(super) enum PickerKind {
         candidates: Vec<ResumeCandidate>,
     },
     /// Launch a new session. The picker shows recent cwds and also accepts
-    /// a free-form path; Tab completes against the filesystem. `agent` is the
+    /// a free-form path with live filesystem matches. `agent` is the
     /// backend this launch will use — seeded from the focused row or default and
-    /// overridable with `Ctrl-o`'s selector or `Ctrl-t` (per-launch only).
+    /// overridable with `Tab` or `Ctrl-t` (per-launch only).
     Workdir {
         agent: AgentKind,
         /// Host this launch will open on — seeded from the focused row or
-        /// default, chosen via `Ctrl-o` or cycled with `Ctrl-h` (per-launch only).
+        /// default, chosen via `Tab` or cycled with `Ctrl-h` (per-launch only).
         /// A remote host opens the session in its pty pool and attaches over ssh (§8).
         host: HostId,
         /// Focused directory captured on open. Offer it on its own host even
@@ -907,16 +910,6 @@ pub(super) enum ConfirmAction {
     },
 }
 
-/// Cached Tab-completion list for the workdir picker. Stored per-App so
-/// repeated Tabs can cycle through the same options without re-reading the
-/// parent directory (the current text after a completion ends with `/`, which
-/// would otherwise switch the parent).
-#[derive(Debug)]
-pub(super) struct WorkdirCompletion {
-    pub matches: Vec<String>,
-    pub index: usize,
-}
-
 // =============================================================================
 // App
 // =============================================================================
@@ -1021,7 +1014,7 @@ pub(super) struct App {
     /// Active picker popup (directory, move-tab, resume, etc.) — `Some` iff
     /// `input_mode == InputMode::Picker`.
     pub(super) picker: Option<ActivePicker>,
-    /// Draft agent/host choices over the directory or resume picker.
+    /// Draft agent and host filters over the resume picker.
     pub(in crate::app) launch_options: Option<launch_options::LaunchOptions>,
     /// The active confirmation overlays, and preserves, the current input mode.
     pub(in crate::app) confirmation: Option<confirm::Confirmation<ConfirmAction>>,
@@ -1058,10 +1051,7 @@ pub(super) struct App {
     /// from disk on startup and pushed-to whenever the user launches a new
     /// session or resumes one. Shown as suggestions in the workdir picker.
     pub(super) recent_cwds: Vec<String>,
-    /// Cached filesystem completions for the workdir picker so repeated Tab
-    /// presses cycle through the same list rather than re-reading directories
-    /// (which would fail once the text is completed past the original prefix).
-    pub(super) workdir_completion: Option<WorkdirCompletion>,
+    launcher: launcher::Launcher,
     /// A window a just-spawned session should get selection on once it appears,
     /// with the instant it was set. `reload_sessions` selects the matching row
     /// then clears it — but if the launcher dies before writing a state file the
@@ -1838,7 +1828,7 @@ impl App {
             agent_order: prefs::default_agent_list(),
             directory_marks: HashMap::new(),
             recent_cwds: Vec::new(),
-            workdir_completion: None,
+            launcher: launcher::Launcher::default(),
             pending_focus_window: None,
             attaching: None,
             failed_launch_focus_queue: Vec::new(),
@@ -2864,7 +2854,7 @@ impl App {
                 if matches!(self.picker.as_ref().map(|p| &p.kind), Some(PickerKind::Workdir {host: current, ..}) if current == &host)
                 {
                     self.workdir_generation = self.workdir_generation.wrapping_add(1);
-                    self.workdir_completion = None;
+                    self.clear_completions();
                 }
                 self.resume_cache.remove(&host);
                 self.reconnect_epochs.remove(&host);
@@ -5557,12 +5547,7 @@ impl App {
         self.refresh_picker_status_bar();
     }
 
-    /// Rebuild the open picker's top status line from its kind. Called
-    /// wherever the values it shows can change: opening, `Ctrl-t`, `Ctrl-h`, and
-    /// the arrival of an async item list.
-    ///
-    /// Only the two pickers that carry per-launch settings get one — the rest
-    /// have nothing to say that their title doesn't already.
+    /// Show resume filters and inventory refresh state above the list.
     pub(super) fn refresh_picker_status_bar(&mut self) {
         let cfg = crate::config::get();
         let ui = &cfg.colors.ui;
@@ -5575,43 +5560,6 @@ impl App {
             return;
         };
         let spans: Vec<Span<'static>> = match &active.kind {
-            PickerKind::Workdir {
-                agent,
-                host,
-                worktree,
-                ..
-            } => {
-                let mut spans = vec![
-                    Span::styled(" Agent ", dim),
-                    Span::styled(agent.label().to_string(), value),
-                ];
-                // The host half only exists when there's more than one to be on.
-                if self.backends.len() > 1 {
-                    spans.push(Span::styled("   Host ", dim));
-                    spans.push(host_span(self, host));
-                }
-                // Shown only when armed, and only where it's possible. An
-                // agent without worktrees says nothing rather than showing a
-                // permanent "off" for a thing it can't do.
-                if let Some(arm) = worktree.as_ref().filter(|_| agent.capabilities().worktrees) {
-                    spans.push(Span::styled("   Worktree ", dim));
-                    let name = arm.name.text();
-                    if arm.naming {
-                        // A block cursor, since the real one sits in the path
-                        // input below and can't be in two places.
-                        spans.push(Span::styled(name.to_string(), value));
-                        spans.push(Span::styled("▏", value));
-                        spans.push(Span::styled(" Enter done  Esc cancel", dim));
-                    } else if name.trim().is_empty() {
-                        // Named by the agent, so say that rather than showing an
-                        // empty value that reads like a field we failed to fill.
-                        spans.push(Span::styled("auto-named".to_string(), value));
-                    } else {
-                        spans.push(Span::styled(name.trim().to_string(), value));
-                    }
-                }
-                spans
-            }
             PickerKind::Resume {
                 host, agent_filter, ..
             } => {
@@ -5804,11 +5752,12 @@ impl App {
     // =============================================================================
 
     /// Open the workdir picker: recent cwds as suggestions, free-form path
-    /// entry via the text input, Tab for filesystem completion. The typed path
+    /// entry and live filesystem suggestions. The typed path
     /// is itself a ranked row (see [`App::sync_workdir_picker_list`]). Where the
     /// new session lands is decided at spawn time by the current
     /// [`SessionsLayout`] (`resolve_spawn_target`), not by the selected window.
     pub(super) fn open_workdir_picker(&mut self) {
+        self.close_launcher();
         self.workdir_generation = self.workdir_generation.wrapping_add(1);
         // Start from the focused row, including a launch still in progress.
         // Saved defaults apply only when the dashboard has no selection.
@@ -5827,11 +5776,10 @@ impl App {
             .filter(|cwd| !cwd.is_empty())
             .map(|cwd| self.shorten_path(&cwd).into_owned());
         let session_dir = cwd.clone().map(|cwd| (host.clone(), cwd));
-        let picker = Picker::new("", Vec::new())
+        let picker = Picker::new("Search directory", Vec::new())
             .with_placeholder("Type a path or pick a recent one…")
-            .with_size(70, 70)
-            .with_free_input(true)
-            .with_tab_completion(true);
+            .with_size(100, 100)
+            .with_free_input(true);
         self.picker = Some(ActivePicker {
             picker,
             // Worktrees start off on every launch. There is no persisted
@@ -5849,8 +5797,8 @@ impl App {
         });
         self.sync_workdir_picker_list();
         self.preselect_workdir();
+        self.refresh_catalog();
         self.input_mode = InputMode::Picker;
-        self.refresh_picker_status_bar();
     }
 
     /// Build picker items for a list of cwds. The strings are already in the
@@ -5860,7 +5808,7 @@ impl App {
     /// shares its icon.
     fn workdir_item(&self, cwd: &str) -> PickerItem {
         let mut item = PickerItem::new(cwd.to_string())
-            .with_filter_text(cwd.to_string())
+            .with_filter_text(format!("{cwd}/"))
             .with_payload(cwd.to_string());
         if self.directory_marks.contains_key(cwd.trim_end_matches('/')) {
             let (icon, color, _) = self.effective_dir_mark(cwd);
@@ -5951,7 +5899,20 @@ impl App {
         {
             recents.push(cwd);
         }
-        let items = self.ranked_workdir_items(&recents, typed.trim(), &host);
+        let mut items = self.ranked_workdir_items(&recents, typed.trim(), &host);
+        let mut seen: std::collections::HashSet<_> = items
+            .iter()
+            .filter_map(|i| i.payload.as_ref())
+            .map(|p| p.trim_end_matches('/').to_owned())
+            .collect();
+        for path in &self.launcher.matches {
+            let dir = path.trim_end_matches('/');
+            if seen.insert(dir.to_owned()) {
+                let mut item = self.workdir_item(dir);
+                item.primary.push('/');
+                items.push(item);
+            }
+        }
         if let Some(active) = self.picker.as_mut() {
             active.picker.items = items;
             let n = active.picker.filtered().len();
@@ -6117,13 +6078,16 @@ impl App {
         ) {
             return;
         }
-        self.workdir_completion = None;
-        if let Some(active) = self.picker.as_mut() {
-            // Clears the input, resets the item cursor, drops any stale error.
-            active.picker.set_text("");
+        if let Some(active) = self.picker.as_mut()
+            && let PickerKind::Workdir { host, .. } = &active.kind
+        {
+            active
+                .picker
+                .set_text(self.launcher.searches.get(host).map_or("", String::as_str));
         }
-        self.sync_workdir_picker_list();
+        self.search_changed();
         self.preselect_workdir();
+        self.refresh_catalog();
     }
 
     /// Drop the highlighted recent-cwd from the workdir picker. Persists the
@@ -6211,98 +6175,6 @@ impl App {
             cached.retain(|c| c.trim_end_matches('/') != key.trim_end_matches('/'));
         }
         true
-    }
-
-    /// Tab-complete on the selected host's filesystem. Repeated Tab cycles
-    /// through cached matches until the input changes.
-    pub(super) fn complete_workdir_in_picker(&mut self) {
-        let Some(active) = self.picker.as_ref() else {
-            return;
-        };
-        let PickerKind::Workdir { host, .. } = &active.kind else {
-            return;
-        };
-        let host = host.clone();
-        let current = active.picker.input.text().to_string();
-
-        // Cycle through the cached list if the current text is still one of its
-        // members. This covers the usual "Tab, Tab, Tab" flow where the input
-        // keeps matching the last-completed entry.
-        if let Some(state) = self.workdir_completion.as_mut()
-            && let Some(pos) = state.matches.iter().position(|m| *m == current)
-        {
-            state.index = (pos + 1) % state.matches.len();
-            let next = state.matches[state.index].clone();
-            if let Some(active) = self.picker.as_mut() {
-                active.picker.set_text(&next);
-            }
-            self.sync_workdir_picker_list();
-            return;
-        }
-
-        // Re-seed against the current prefix. Both the prefix we send and the
-        // matches we get back are in the host-canonical `~` form (§3), so a `~`
-        // resolves against the *host's* home with no home ever reaching the
-        // client. Completion is inherently a live filesystem read, so this one
-        // crosses the wire in a background operation.
-        if self.persistence.is_some() && self.is_direct_local(&host) {
-            let prefix = current.clone();
-            self.start_operation(
-                format!("complete:{}:{current}", host.0),
-                format!("Completing directory…\n{current}"),
-                None,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        cm_core::backend::LocalBackend::new().complete_path(&prefix)
-                    })
-                    .await
-                    .map_err(anyhow::Error::from)
-                },
-                move |app, matches| {
-                    app.apply_workdir_completion(&host, &current, matches);
-                },
-            );
-            return;
-        }
-        if let Some(Backend::Remote(remote)) = self.backend_for(&host) {
-            let remote = remote.clone();
-            let owner = remote.clone();
-            let prefix = current.clone();
-            self.start_operation(
-                format!("complete:{}:{current}", host.0),
-                format!("Completing directory…\n{}: {current}", host.0),
-                None,
-                async move { remote.complete_workdir(prefix).await },
-                move |app, matches| {
-                    if !matches!(app.backend_for(&host), Some(Backend::Remote(current)) if std::sync::Arc::ptr_eq(current, &owner)) { return }
-                    app.apply_workdir_completion(&host, &current, matches);
-                },
-            );
-            return;
-        }
-        let matches = self.host_complete_path(&host, &current);
-        if matches.is_empty() {
-            return;
-        }
-
-        if let Some(active) = self.picker.as_mut() {
-            active.picker.set_text(&matches[0]);
-        }
-        self.workdir_completion = Some(WorkdirCompletion { matches, index: 0 });
-        self.sync_workdir_picker_list();
-    }
-
-    fn apply_workdir_completion(&mut self, host: &HostId, current: &str, matches: Vec<String>) {
-        if !matches!(self.picker.as_ref(), Some(active) if matches!(&active.kind, PickerKind::Workdir { host: h, .. } if h == host) && active.picker.input.text() == current)
-        {
-            return;
-        }
-        if matches.is_empty() {
-            return;
-        }
-        self.picker.as_mut().unwrap().picker.set_text(&matches[0]);
-        self.workdir_completion = Some(WorkdirCompletion { matches, index: 0 });
-        self.sync_workdir_picker_list();
     }
 
     /// A path as it should read on screen.

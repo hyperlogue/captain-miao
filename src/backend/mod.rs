@@ -1489,8 +1489,30 @@ impl Backend {
         }
     }
 
-    /// Owned launch operation for the dashboard's background worker. Never
-    /// retry automatically: an unacknowledged reservation may have succeeded.
+    /// Only daemon-backed launches can negotiate settings on the live link.
+    pub(crate) fn launch_tower(&self) -> Option<&Arc<tower_remote::TowerLink>> {
+        let Self::Remote(remote) = self else {
+            return None;
+        };
+        remote.tower.as_ref().filter(|link| link.enabled)
+    }
+
+    pub(crate) fn new_session_task(
+        &self,
+        spec: OpenSpec,
+        options: tower_remote::Overrides,
+    ) -> OpenSessionTask {
+        if options == tower_remote::Overrides::default() {
+            return self.open_session_task(spec);
+        }
+        let link = self.launch_tower().cloned();
+        Box::pin(async move {
+            let tower =
+                link.ok_or_else(|| anyhow::anyhow!("Tower launch settings no longer available"))?;
+            tower.open_with_options(spec, options).await
+        })
+    }
+
     pub(crate) fn open_session_task(&self, spec: OpenSpec) -> OpenSessionTask {
         self.open_session_with_source(spec).1
     }

@@ -81,10 +81,26 @@ On macOS, system wake or network changes trigger an immediate connection check.
 The check waits three seconds before reconnecting stalled links.
 Recovery requires active Wi-Fi or VPN.
 
-In the directory picker, press `Ctrl-o` to select an agent and host.
-Press `qwertyuiop` for agents and `asdfgzxcvb` for hosts (`[` and `]` turn pages).
-Press `Enter` to confirm choices, `Ctrl-o` to launch immediately, or `Esc` to cancel.
-Shortcuts `Ctrl-t` and `Ctrl-h` cycle agents and hosts.
+The launcher opens with directory search focused. Type to filter recent paths
+and see matching folders from the selected host below them. Use ↑ and ↓ to
+highlight a path. At the end of the input, → fills the highlighted path and
+adds a slash. `Ctrl-l` fills its parent, so you can quickly find a sibling.
+`Ctrl-d` forgets a recent directory.
+
+Press `Tab` to switch between search and launch settings. Jump to harness,
+host, model or effort with `1`–`4`. Use the letter beside a choice
+(`qwerasdf`) to select it and advance. The brackets `[` and `]` change pages.
+`Enter` launches from either pane. `Esc` returns to search, then closes the
+launcher. The old launcher shortcut `Ctrl-o` now shows a hint.
+
+From search, `Ctrl-t` and `Ctrl-h` cycle harnesses and hosts. For harnesses
+that support worktrees, press `Ctrl-g`, optionally type a name, then press
+`Enter` to accept or `Esc` to disarm. Press `Enter` again to launch.
+
+Model and effort choices apply only to the new session. They require a
+Tower daemon advertising `session.launch-options.v1`. The currently pinned
+Tower build lacks this capability, so these rows show defaults. Changing
+host or harness clears both overrides.
 
 Press `r` to resume a conversation. In the picker, press `Ctrl-o` to filter
 by agent and host (`0` for all, `qwertyuiop` per agent). Press `Enter` to apply
@@ -268,9 +284,9 @@ retries.
 
 On an opted-in SSH host, Tower replaces `miao-server` for the session list,
 resume history, host metrics and Git operations. Tower can also supply recently
-used working directories. For Tab completion and the directory check before
+used working directories. For directory suggestions and the directory check before
 launch, Miao runs shell commands over its existing SSH connection. Typing
-`~/.sys` and pressing Tab matches hidden directories in the remote home.
+`~/.sys` shows matching hidden directories in the remote home.
 Shell work tabs and configured port forwards reuse the same SSH connection.
 Enable clipboard sharing on the host to paste local images into an attached
 Tower terminal on a daemon that advertises image clipboard support.

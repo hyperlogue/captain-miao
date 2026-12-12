@@ -97,7 +97,11 @@ impl App {
         if self.input_mode == InputMode::Picker
             && let Some(active) = &self.picker
         {
-            active.picker.draw(frame, body);
+            if matches!(active.kind, PickerKind::Workdir { .. }) {
+                self.draw_launcher(frame, body);
+            } else {
+                active.picker.draw(frame, body);
+            }
         }
         self.draw_launch_options(frame, body);
         if self.input_mode == InputMode::Help {
@@ -131,8 +135,14 @@ impl App {
         self.draw_upgrade_notices(frame, frame.area());
         // Resolve image cells only after every overlay has cleared/painted its
         // area, so images cannot leak over preferences, dialogs or notifications.
-        self.agent_logos
-            .collect(frame.buffer_mut(), self.last_table_rect.unwrap_or_default());
+        self.agent_logos.collect(
+            frame.buffer_mut(),
+            if self.input_mode == InputMode::Picker {
+                body
+            } else {
+                self.last_table_rect.unwrap_or_default()
+            },
+        );
     }
 
     /// The "Attaching…" overlay shown while an attach is in flight.
@@ -1729,11 +1739,6 @@ impl App {
                 spans
             }
             InputMode::Picker => {
-                // Static labels only. The *values* these keys change — the
-                // agent, the host — live on the popup's own top line now
-                // (`App::refresh_picker_status_bar`), right under the title and
-                // above the input they govern, instead of down here among fixed
-                // hint text.
                 let mut spans = hint_pair("type", "filter");
                 spans.extend(hint_pair("↑/↓", "navigate"));
                 spans.extend(hint_pair("Enter", "select"));
@@ -1760,17 +1765,33 @@ impl App {
                     Some(PickerKind::Workdir { agent, .. }) => {
                         // Put launch choices before editing hints so the
                         // selector remains discoverable in narrow terminals.
-                        spans = hint_pair("Ctrl-o", "agent & host");
+                        spans = hint_pair(
+                            "Tab",
+                            if self.launcher.focus.is_some() {
+                                "search"
+                            } else {
+                                "settings"
+                            },
+                        );
                         spans.extend(hint_pair("Enter", "launch"));
-                        spans.extend(hint_pair("Esc", "cancel"));
-                        spans.extend(hint_pair("↑/↓", "navigate"));
-                        spans.extend(hint_pair("Tab", "complete"));
-                        spans.extend(hint_pair("Ctrl-d", "drop dir"));
-                        // Hidden for an agent that has no worktrees, the same
-                        // rule as `t` on zellij and the layout toggle on tmux:
-                        // don't offer a key that can only report it does nothing.
-                        if agent.capabilities().worktrees {
-                            spans.extend(hint_pair("Ctrl-g", "worktree"));
+                        if self.launcher.focus.is_some() {
+                            spans.extend(hint_pair("1–4", "row"));
+                            spans.extend(hint_pair("qwerasdf", "choose"));
+                            spans.extend(hint_pair("[]", "page"));
+                        } else {
+                            spans.extend(hint_pair("Esc", "cancel"));
+                            spans.extend(hint_pair("Ctrl-l", "parent"));
+                            spans.extend(hint_pair("→", "complete"));
+                            spans.extend(hint_pair("↑/↓", "navigate"));
+                            spans.extend(hint_pair("Ctrl-d", "drop dir"));
+                            spans.extend(hint_pair("Ctrl-t", "harness"));
+                            spans.extend(hint_pair("Ctrl-h", "host"));
+                            // Hidden for an agent that has no worktrees, the same
+                            // rule as `t` on zellij and the layout toggle on tmux:
+                            // don't offer a key that can only report it does nothing.
+                            if agent.capabilities().worktrees {
+                                spans.extend(hint_pair("Ctrl-g", "worktree"));
+                            }
                         }
                     }
                     Some(PickerKind::Resume { .. }) => {

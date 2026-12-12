@@ -486,10 +486,6 @@ pub(in crate::app) enum PickerEvent {
     /// text off the picker (`input.text()`), so the variant carries no payload.
     /// Only emitted when `free_input` is enabled.
     SubmitFree,
-    /// Tab pressed. The caller should run custom completion logic, then call
-    /// `Picker::set_text` with the completed text. Only emitted when
-    /// `handles_tab` is enabled.
-    TabComplete,
 }
 
 /// Telescope-style filterable picker popup: a search line on top, a list of
@@ -510,8 +506,7 @@ pub(in crate::app) struct Picker {
     /// the filtered list is empty. Used by the workdir picker, which injects
     /// the typed path as a ranked row so Enter is almost always `Submit`.
     pub free_input: bool,
-    /// If true, Tab emits `PickerEvent::TabComplete` instead of being ignored.
-    pub handles_tab: bool,
+    pub inactive_input: bool,
     /// Transient error shown under the search line (e.g. "not a directory").
     /// Cleared on the next edit. Set by the caller via `set_error`.
     pub error: Option<String>,
@@ -519,13 +514,7 @@ pub(in crate::app) struct Picker {
     /// input, on a lifted background so it reads as chrome rather than as
     /// another list row.
     ///
-    /// This is where a picker's live *settings* live — the agent and host a new
-    /// session will open on, the host a resume list is scoped to. They used to
-    /// ride the dashboard's footer ribbon beside the key hints, which put a
-    /// changing value inside a strip of fixed labels: the eye had to leave the
-    /// popup to find what the popup was about, and `Ctrl-t` appeared to do
-    /// nothing until you looked away from it. The dashboard's bar keeps only
-    /// the static hints now.
+    /// Resume filters stay visible here as the list changes.
     ///
     /// It sits at the *top* rather than the bottom because on a tall popup the
     /// two things that decide what Enter does — the settings and the path being
@@ -551,7 +540,7 @@ impl Picker {
             size_percent: (70, 70),
             user_selected: false,
             free_input: false,
-            handles_tab: false,
+            inactive_input: false,
             error: None,
             status_bar: None,
             loading: false,
@@ -571,11 +560,6 @@ impl Picker {
 
     pub fn with_free_input(mut self, v: bool) -> Self {
         self.free_input = v;
-        self
-    }
-
-    pub fn with_tab_completion(mut self, v: bool) -> Self {
-        self.handles_tab = v;
         self
     }
 
@@ -687,9 +671,6 @@ impl Picker {
                 }
                 return PickerEvent::Noop;
             }
-            KeyCode::Tab if self.handles_tab => {
-                return PickerEvent::TabComplete;
-            }
             _ => {}
         }
 
@@ -727,10 +708,6 @@ impl Picker {
         } else {
             format!("{sel_display} of {visible} ({total} total)")
         };
-        // An empty title takes the counter down with it: the border goes bare
-        // rather than carrying a stray "(1 of 12)" with nothing to name what it
-        // counts. The workdir picker is the one that asks for this — its
-        // settings line and its list already say everything a heading would.
         let block = match self.title.is_empty() {
             true => Block::default().borders(Borders::ALL),
             false => Block::default()
@@ -820,7 +797,11 @@ impl Picker {
             // Render the cursor with `Modifier::REVERSED` so the terminal's own
             // theme picks the fg/bg combo — hardcoding colors breaks on themes
             // where e.g. `white` maps to a near-black shade.
-            let reversed = Style::default().add_modifier(Modifier::REVERSED);
+            let reversed = if self.inactive_input {
+                Style::default()
+            } else {
+                Style::default().add_modifier(Modifier::REVERSED)
+            };
             let cursor_span = if at.is_empty() {
                 Span::styled(" ", reversed)
             } else {
@@ -837,7 +818,15 @@ impl Picker {
             }
             Line::from(spans)
         };
-        frame.render_widget(Paragraph::new(search_line), chunks[0]);
+        // Keep the insertion point in view in the split launcher.
+        let mut input = Paragraph::new(search_line);
+        if self.free_input {
+            use unicode_width::UnicodeWidthStr;
+            let x = self.input.text()[..self.input.cursor()].width() + 3;
+            let offset = x.saturating_sub(chunks[0].width as usize);
+            input = input.scroll((0, offset.min(u16::MAX as usize) as u16));
+        }
+        frame.render_widget(input, chunks[0]);
 
         // Spacer line (chunks[1]) doubles as the error slot.
         if let Some(err) = &self.error {
@@ -910,10 +899,25 @@ impl Picker {
             let i = i + start;
             let item = &self.items[idx];
             let is_sel = i == sel;
-            let title_text = truncate_str(
-                item.primary.trim(),
-                title_width.saturating_sub(2 + prefix_slot),
-            );
+            let width = title_width.saturating_sub(2 + prefix_slot);
+            let title = item.primary.trim();
+            let title_text = if self.free_input && title.width() > width {
+                // Sibling directories share their prefix. Preserve the stem
+                // even when the settings pane leaves little room for paths.
+                use unicode_segmentation::UnicodeSegmentation;
+                let mut remaining = width.saturating_sub(1);
+                let mut start = title.len();
+                for (idx, cluster) in title.grapheme_indices(true).rev() {
+                    let Some(next) = remaining.checked_sub(cluster.width()) else {
+                        break;
+                    };
+                    remaining = next;
+                    start = idx;
+                }
+                format!("…{}", &title[start..])
+            } else {
+                truncate_str(title, width)
+            };
             let mut spans: Vec<Span> = Vec::with_capacity(4);
             if is_sel {
                 spans.push(Span::styled("\u{276F} ", chevron_style));

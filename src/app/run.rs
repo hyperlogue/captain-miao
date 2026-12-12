@@ -1543,6 +1543,7 @@ fn record_launch_window(
 
 fn start_new_session(
     app: &mut App,
+    options: crate::backend::tower_remote::Overrides,
     agent: AgentKind,
     cwd: String,
     host: HostId,
@@ -1574,7 +1575,7 @@ fn start_new_session(
         Backend::Local(_) => None,
         Backend::Remote(remote) => Some(Arc::clone(remote)),
     };
-    let open = backend.open_session_task(spec);
+    let open = backend.new_session_task(spec, options);
     let window = launch_window(app, agent, &cwd, &host, &LAUNCH_COPY_NEW);
     app.record_launch_cwd(&host, &cwd);
     let notice = app.notify(
@@ -3244,6 +3245,7 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
                 match action {
                     Action::FocusWindow(id) => start_focus(&mut app, id),
                     Action::ValidateWorkdir {
+                        options,
                         agent,
                         host,
                         cwd,
@@ -3263,7 +3265,7 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
                             .as_ref()
                             .map(|p| p.picker.input.text().to_string());
                         app.start_operation(
-                            format!("validate:{}:{cwd}", host.0),
+                            format!("validate:{}:{cwd}:{generation}", host.0),
                             format!("Checking directory…\n{}: {cwd}", host.0), None,
                             async move {
                                 if let Some(remote) = remote {
@@ -3282,19 +3284,20 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
                                 }
                                 app.picker = None;
                                 app.launch_options = None;
-                                app.workdir_completion = None;
+                                app.close_launcher();
                                 app.input_mode = InputMode::Normal;
-                                app.pending_actions.push_back(Action::NewSessionSplit { agent, host, cwd, worktree });
+                                app.pending_actions.push_back(Action::NewSessionSplit { agent, host, cwd, worktree,options });
                             },
                         );
                     }
                     Action::NewSessionSplit {
+                        options,
                         agent,
                         cwd,
                         host,
                         worktree,
                     } => {
-                        start_new_session(&mut app, agent, cwd, host, worktree);
+                        start_new_session(&mut app, options, agent, cwd, host, worktree);
                         // Acknowledge this keystroke before any further terminal
                         // reads or background maintenance on the next pass.
                         terminal.draw(|frame| app.draw(frame))?;
@@ -4060,6 +4063,7 @@ mod tests {
             app.backends.push(Backend::Remote(remote));
             start_new_session(
                 &mut app,
+                Default::default(),
                 AgentKind::Codex,
                 "/work/project".into(),
                 host,
@@ -4473,6 +4477,7 @@ mod tests {
     fn a_validated_directory_can_launch_without_waiting_for_more_input() {
         let mut app = App::new();
         app.pending_actions.push_back(Action::NewSessionSplit {
+            options: Default::default(),
             agent: AgentKind::Codex,
             host: HostId::local(),
             cwd: "/project".into(),
