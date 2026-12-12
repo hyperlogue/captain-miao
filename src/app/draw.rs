@@ -1775,6 +1775,7 @@ impl App {
                         );
                         spans.extend(hint_pair("Enter", "launch"));
                         if self.launcher.focus.is_some() {
+                            spans.extend(hint_pair("hjkl", "navigate"));
                             spans.extend(hint_pair("1–4", "row"));
                             spans.extend(hint_pair("qwerasdf", "choose"));
                             spans.extend(hint_pair("[]", "page"));

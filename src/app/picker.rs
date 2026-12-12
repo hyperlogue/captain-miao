@@ -529,6 +529,11 @@ pub(in crate::app) struct Picker {
     pub item_spacing: u16,
 }
 
+pub(super) struct DirectoryHints {
+    pub loading: bool,
+    pub settings_active: bool,
+}
+
 impl Picker {
     pub fn new(title: impl Into<String>, items: Vec<PickerItem>) -> Self {
         Self {
@@ -695,7 +700,7 @@ impl Picker {
         &self,
         frame: &mut Frame,
         area: Rect,
-        directory_loading: Option<bool>,
+        directory: Option<DirectoryHints>,
     ) {
         let (w, h) = self.size_percent;
         let popup = centered_rect(w, h, area);
@@ -723,7 +728,7 @@ impl Picker {
                 .borders(Borders::ALL)
                 .title(format!(" {} ({counter}) ", self.title)),
         };
-        let block = if let Some(loading) = directory_loading {
+        let block = if let Some(hints) = &directory {
             let accent = Style::default().fg(crate::config::get().colors.ui.title_fg);
             let block =
                 block.title_bottom(Line::from(" Ctrl-1…6 select   Tab complete ").right_aligned());
@@ -732,7 +737,7 @@ impl Picker {
             } else {
                 block.border_style(accent)
             };
-            if loading {
+            if hints.loading {
                 block.title(
                     Line::styled(
                         " Loading… ",
@@ -847,7 +852,7 @@ impl Picker {
                 cursor_span,
                 Span::raw(after),
             ];
-            if directory_loading.is_none() && !self.items.is_empty() {
+            if directory.is_none() && !self.items.is_empty() {
                 spans.push(Span::styled(format!("   {visible}/{total}"), dim));
             }
             Line::from(spans)
@@ -873,7 +878,7 @@ impl Picker {
 
         let list_area = chunks[2];
         if visible == 0 {
-            if directory_loading == Some(true) {
+            if directory.is_some_and(|h| h.loading) {
                 return;
             }
             let msg = if self.loading {
@@ -957,11 +962,12 @@ impl Picker {
             } else {
                 spans.push(Span::raw("  "));
             }
-            if directory_loading.is_some() {
-                spans.push(Span::styled(
-                    format!("{}  ", i - start + 1),
-                    Style::default().fg(cfg.colors.ui.title_fg).bold(),
+            if let Some(hints) = &directory {
+                spans.push(super::launcher::shortcut(
+                    (b'1' + (i - start) as u8) as char,
+                    hints.settings_active,
                 ));
+                spans.push(Span::raw("  "));
             }
             if prefix_slot > 0 {
                 if let Some((icon, color)) = &item.prefix {

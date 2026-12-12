@@ -44,14 +44,14 @@ fn inline_settings_follow_preferences_and_advance_without_eating_path_keys() {
     d.press_ctrl(KeyCode::Char('o'));
     assert_eq!(d.app.launcher.focus, None);
     assert_eq!(picker_input_text(&d.app), "qw12");
+    d.press_ctrl(KeyCode::Char('o'));
+    d.press(KeyCode::Char('w'));
+    assert_eq!(d.app.launcher.focus, Some(1));
     let out = d.render();
     assert!(
         out.contains("q ⬡ Codex") && out.contains("w ✳ Claude") && !out.contains("Kimi"),
         "{out}"
     );
-    d.press_ctrl(KeyCode::Char('o'));
-    d.press(KeyCode::Char('w'));
-    assert_eq!(d.app.launcher.focus, Some(1));
     d.press(KeyCode::Char('w'));
     assert_eq!(d.app.launcher.focus, None);
     assert_eq!(picker_input_text(&d.app), "qw12");
@@ -214,6 +214,23 @@ fn inventory_keeps_preference_order_and_never_silently_retargets() {
     );
     assert!(d.press(KeyCode::Enter).is_none());
     assert!(d.render().contains("Harness unavailable"));
+    d.app.select_harness(AgentKind::Claude);
+    d.app.use_inventory(AgentKind::Claude, inventory.clone());
+    let view = d.render();
+    for row in ["Model", "Effort"] {
+        let line = view.lines().find(|line| line.contains(row)).unwrap();
+        assert_eq!(
+            line.split_once(row)
+                .unwrap()
+                .1
+                .split('│')
+                .next()
+                .unwrap()
+                .trim(),
+            "Default",
+            "{view}"
+        );
+    }
     d.app.select_harness(AgentKind::Codex);
     d.app.use_inventory(AgentKind::Codex, inventory);
     let view = d.render();
@@ -284,13 +301,15 @@ fn directory_keys_follow_six_visible_rows_and_focus_host() {
     d.press(KeyCode::Char('O'));
     let out = d.render();
     assert!(
-        out.contains("6  ~/folder-6") && !out.contains("~/folder-7"),
+        out.contains("~/folder-6") && !out.contains("~/folder-7"),
         "{out}"
     );
     for _ in 0..7 {
         d.press(KeyCode::Down);
     }
+    d.press_ctrl(KeyCode::Char('o'));
     let out = d.render();
+    d.press_ctrl(KeyCode::Char('o'));
     assert!(
         out.contains("1  ~/folder-3") && out.contains("6  ~/folder-8"),
         "{out}"
@@ -335,4 +354,105 @@ fn model_visibility_persists_by_harness_and_can_restore_hidden_choices() {
     d.press(KeyCode::Char('r'));
     d.press(KeyCode::Esc);
     assert!(d.render().contains("Legacy"));
+}
+
+#[test]
+fn settings_navigation_changes_choices_without_advancing_and_tracks_pages() {
+    let mut d = with_hosts(17, 80, 24);
+    d.app.agent_order = vec![(AgentKind::Claude, true), (AgentKind::Codex, true)];
+    d.press(KeyCode::Char('O'));
+    d.press_ctrl(KeyCode::Char('o'));
+    d.press(KeyCode::Char('h'));
+    assert!(launcher_selection(&mut d, "host-16"));
+    d.press(KeyCode::Char('l'));
+    assert!(launcher_selection(&mut d, "local"));
+    d.press_ctrl(KeyCode::Char('f'));
+    assert!(launcher_selection(&mut d, "host-01"));
+    d.press_ctrl(KeyCode::Char('b'));
+    assert!(launcher_selection(&mut d, "local"));
+    d.press(KeyCode::Char('j'));
+    d.press(KeyCode::Right);
+    assert!(launcher_selection(&mut d, "Codex"));
+    d.press(KeyCode::Left);
+    assert!(launcher_selection(&mut d, "Claude"));
+    d.press(KeyCode::Char('k'));
+    assert_eq!(d.app.launcher.focus, Some(0));
+    d.press_ctrl(KeyCode::Char('n'));
+    assert_eq!(d.app.launcher.focus, Some(1));
+    d.press_ctrl(KeyCode::Char('p'));
+    assert_eq!(d.app.launcher.focus, Some(0));
+    d.press(KeyCode::Up);
+    assert_eq!(d.app.launcher.focus, Some(3));
+    d.press(KeyCode::Down);
+    assert_eq!(d.app.launcher.focus, Some(0));
+}
+
+#[test]
+fn launcher_legends_reserve_space_and_use_yellow_only_when_active() {
+    use ratatui::style::Color;
+    let mut d = with_hosts(2, 100, 24);
+    d.app.agent_order = vec![(AgentKind::Claude, true), (AgentKind::Codex, true)];
+    d.press(KeyCode::Char('O'));
+    let out = d.render();
+    assert!(
+        !out.contains("1 Host") && !out.contains("1  ~/project") && !out.contains("q local"),
+        "{out}"
+    );
+    let buf = d.terminal.backend().buffer();
+    let pos = |buf: &ratatui::buffer::Buffer| {
+        ["~/project", "host-01", "Harness"].map(|s| find_cell(buf, s).unwrap())
+    };
+    let initial = pos(buf);
+    let hint = find_cell(buf, "Ctrl-o focus").unwrap();
+    assert_eq!(buf[hint].fg, Color::DarkGray);
+    assert!(hint.0 > initial[2].0);
+    d.press_ctrl(KeyCode::Char('o'));
+    let out = d.render();
+    assert!(!out.contains("q ✳ Claude"), "{out}");
+    let buf = d.terminal.backend().buffer();
+    assert_eq!(pos(buf), initial);
+    for s in ["1 Host", "2 Harness", "q local", "1  ~/project"] {
+        assert_eq!(buf[find_cell(buf, s).unwrap()].fg, Color::Yellow, "{out}");
+    }
+    d.press(KeyCode::Down);
+    let out = d.render();
+    assert_eq!(pos(d.terminal.backend().buffer()), initial);
+    assert!(
+        out.contains("q ✳ Claude") && !out.contains("q local"),
+        "{out}"
+    );
+}
+
+#[test]
+fn claude_navigation_keeps_the_versioned_model_and_effort() {
+    let mut d = with_hosts(1, 80, 24);
+    d.app.new_session_agent = AgentKind::Claude;
+    d.press(KeyCode::Char('O'));
+    d.app.use_inventory(
+        AgentKind::Claude,
+        std::sync::Arc::new(
+            serde_json::from_value(serde_json::json!({"harnesses":[
+                {"harness":"claude-code","models":[
+                    {"id":"claude-opus-5-5","label":"Opus 5.5"},
+                    {"id":"claude-fable-5-2","label":"Fable 5.2","efforts":["high","xhigh"]},
+                    {"id":"claude-sonnet-5-5","label":"Sonnet 5.5"},
+                    {"id":"claude-haiku-5-5","label":"Haiku 5.5"}
+                ]}
+            ]}))
+            .unwrap(),
+        ),
+    );
+    d.press_ctrl(KeyCode::Char('o'));
+    d.press(KeyCode::Char('3'));
+    d.press(KeyCode::Char('l'));
+    d.press_ctrl(KeyCode::Char('f'));
+    assert_eq!(d.app.launcher.focus, Some(2));
+    assert!(launcher_selection(&mut d, "Fable 5.2"));
+    d.press(KeyCode::Down);
+    d.press(KeyCode::Left);
+    assert_eq!(d.app.launcher.focus, Some(3));
+    assert!(launcher_selection(&mut d, "xhigh"));
+    assert!(
+        matches!(d.press(KeyCode::Enter),Some(Action::NewSessionSplit{options,..}) if options.model.as_deref()==Some("claude-fable-5-2") && options.effort.as_deref()==Some("xhigh"))
+    );
 }

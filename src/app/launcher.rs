@@ -6,11 +6,11 @@ use super::{
 };
 use crate::backend::tower_remote::{Catalog, Inventory, LAUNCH_OPTIONS, Overrides};
 use crate::{agent::AgentKind, backend::Backend, state::HostId};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::Style,
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -20,6 +20,13 @@ use std::sync::Arc;
 const KEYS: &str = "qwerasdf";
 const COMPLETE: &str = "directory-suggestions";
 
+pub(super) fn shortcut(key: char, visible: bool) -> Span<'static> {
+    Span::styled(
+        if visible { key.to_string() } else { " ".into() },
+        Style::default().fg(Color::Yellow).bold(),
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Launcher {
     pub focus: Option<usize>,
@@ -28,7 +35,8 @@ pub(super) struct Launcher {
     pub(super) inventory: Option<Arc<Inventory>>,
     loading: bool,
     reason: &'static str,
-    page: usize,
+    // Only bracket navigation overrides the selected option’s page.
+    page: Option<usize>,
     width: u16,
     directory_rows: Option<usize>,
     pub matches: Vec<String>,
@@ -71,7 +79,7 @@ impl App {
         self.launcher.inventory = None;
         self.launcher.loading = false;
         self.launcher.catalog = Catalog::default();
-        self.launcher.reason = "Tower required";
+        self.launcher.reason = "";
         let Some(link) = self
             .backend_for(&host)
             .and_then(Backend::launch_tower)
@@ -80,7 +88,6 @@ impl App {
             return;
         };
         if !link.supports(LAUNCH_OPTIONS) {
-            self.launcher.reason = "Tower upgrade required";
             return;
         }
         if let Some(inventory) = link.cached_inventory() {
@@ -143,14 +150,14 @@ impl App {
             if !catalog.models.is_empty() && self.launcher.catalog.models.is_empty() {
                 "All models hidden · m to manage"
             } else {
-                "Unsupported"
+                ""
             }
         } else {
             "Harness unavailable"
         };
         self.launcher.inventory = Some(inventory);
         if matches!(self.launcher.focus, Some(1 | 2)) {
-            self.launcher.page = 0;
+            self.launcher.page = None;
         }
     }
 
@@ -366,7 +373,7 @@ impl App {
 
     fn focus_setting(&mut self, row: Option<usize>) {
         self.launcher.focus = row;
-        self.launcher.page = 0;
+        self.launcher.page = None;
         if let Some(a) = &mut self.picker {
             a.picker.inactive_input = row.is_some();
         }
@@ -376,87 +383,134 @@ impl App {
         self.focus_setting(self.launcher.focus.is_none().then_some(0));
     }
 
+    fn selected_settings(
+        &self,
+        choices: &[Vec<String>; 4],
+        agents: &[AgentKind],
+    ) -> [Option<usize>; 4] {
+        let Some(PickerKind::Workdir { agent, host, .. }) = self.picker.as_ref().map(|a| &a.kind)
+        else {
+            return [None; 4];
+        };
+        [
+            choices[0].iter().position(|h| h == &host.0),
+            agents.iter().position(|a| a == agent),
+            Some(self.launcher.model().map_or(0, |i| i + 1)),
+            Some(
+                self.launcher
+                    .options
+                    .effort
+                    .as_ref()
+                    .and_then(|v| self.launcher.efforts().iter().position(|e| e == v))
+                    .map_or(0, |i| i + 1),
+            ),
+        ]
+    }
+
     pub(super) fn settings_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Esc {
-            self.focus_setting(None);
-            return;
-        }
-        if !key.modifiers.is_empty() {
-            return;
-        }
-        let KeyCode::Char(c) = key.code else { return };
         let Some(row) = self.launcher.focus else {
             return;
         };
-        if c == 'm' {
-            self.open_launcher_models();
-            return;
+        let code = match (key.modifiers, key.code) {
+            (KeyModifiers::CONTROL, KeyCode::Char('b'))
+            | (KeyModifiers::NONE, KeyCode::Char('h')) => KeyCode::Left,
+            (KeyModifiers::CONTROL, KeyCode::Char('f'))
+            | (KeyModifiers::NONE, KeyCode::Char('l')) => KeyCode::Right,
+            (KeyModifiers::CONTROL, KeyCode::Char('p'))
+            | (KeyModifiers::NONE, KeyCode::Char('k')) => KeyCode::Up,
+            (KeyModifiers::CONTROL, KeyCode::Char('n'))
+            | (KeyModifiers::NONE, KeyCode::Char('j')) => KeyCode::Down,
+            (KeyModifiers::NONE, code) => code,
+            _ => return,
+        };
+        match code {
+            KeyCode::Esc => return self.focus_setting(None),
+            KeyCode::Up => return self.focus_setting(Some((row + 3) % 4)),
+            KeyCode::Down => return self.focus_setting(Some((row + 1) % 4)),
+            KeyCode::Char(c @ '1'..='4') => {
+                return self.focus_setting(Some((c as u8 - b'1') as usize));
+            }
+            KeyCode::Char('m') => return self.open_launcher_models(),
+            _ => {}
         }
         let choices = self.choices();
-        if let '1'..='4' = c {
-            self.focus_setting(Some((c as u8 - b'1') as usize));
+        let len = choices[row].len();
+        if len == 0 {
             return;
         }
+        let agents = self.enabled_harnesses();
+        let current = self.selected_settings(&choices, &agents)[row];
         let size = self.per_page(row, &choices[row]);
-        let pages = choices[row].len().div_ceil(size).max(1);
-        match c {
-            '[' => self.launcher.page = self.launcher.page.saturating_sub(1),
-            ']' => self.launcher.page = (self.launcher.page + 1).min(pages - 1),
-            _ => {
-                let Some(index) = KEYS.find(c) else { return };
-                if index >= size {
-                    return;
-                }
-                let i = self.launcher.page * size + index;
-                let agents = self.enabled_harnesses();
-                let Some(active) = &mut self.picker else {
-                    return;
-                };
-                let PickerKind::Workdir { host, .. } = &mut active.kind else {
-                    return;
-                };
-                match row {
-                    1 => {
-                        let Some(next) = agents.get(i) else { return };
-                        self.select_harness(*next);
-                    }
-                    0 => {
-                        let Some(next) = choices[0].get(i) else {
-                            return;
-                        };
-                        if host.0 != *next {
-                            *host = HostId(next.clone());
-                            self.reseed_workdir_for_host();
-                        }
-                    }
-                    2 if i < choices[2].len() => {
-                        self.launcher.options.model = i
-                            .checked_sub(1)
-                            .map(|j| self.launcher.catalog.models[j].id.clone());
-                        if self
-                            .launcher
-                            .options
-                            .effort
-                            .as_ref()
-                            .is_some_and(|e| !self.launcher.efforts().contains(e))
-                        {
-                            self.launcher.options.effort = None;
-                            active.picker.set_error("Effort reset for this model");
-                        }
-                    }
-                    3 if i < choices[3].len() => {
-                        self.launcher.options.effort =
-                            i.checked_sub(1).map(|j| self.launcher.efforts()[j].clone());
-                    }
-                    _ => return,
-                }
-                let choices = self.choices();
-                self.workdir_generation = self.workdir_generation.wrapping_add(1);
-                self.focus_setting(
-                    (row + 1..4)
-                        .find(|r| !choices[*r].is_empty() || (*r == 2 && self.launcher.loading)),
-                );
+        let page = self.launcher.page.unwrap_or(current.unwrap_or(0) / size);
+        let i = match code {
+            KeyCode::Left => (current.unwrap_or(0) + len - 1) % len,
+            KeyCode::Right => current.map_or(0, |i| (i + 1) % len),
+            KeyCode::Char('[') => {
+                self.launcher.page = Some(page.saturating_sub(1));
+                return;
             }
+            KeyCode::Char(']') => {
+                self.launcher.page = Some((page + 1).min(len.div_ceil(size) - 1));
+                return;
+            }
+            KeyCode::Char(c) => {
+                let Some(index) = KEYS.find(c) else { return };
+                if index >= size || page * size + index >= len {
+                    return;
+                }
+                page * size + index
+            }
+            _ => return,
+        };
+        let Some(active) = &mut self.picker else {
+            return;
+        };
+        let PickerKind::Workdir { host, .. } = &mut active.kind else {
+            return;
+        };
+        match row {
+            1 => {
+                let Some(next) = agents.get(i) else { return };
+                self.select_harness(*next);
+            }
+            0 => {
+                let Some(next) = choices[0].get(i) else {
+                    return;
+                };
+                if host.0 != *next {
+                    *host = HostId(next.clone());
+                    self.reseed_workdir_for_host();
+                }
+            }
+            2 => {
+                self.launcher.options.model = i
+                    .checked_sub(1)
+                    .map(|j| self.launcher.catalog.models[j].id.clone());
+                if self
+                    .launcher
+                    .options
+                    .effort
+                    .as_ref()
+                    .is_some_and(|e| !self.launcher.efforts().contains(e))
+                {
+                    self.launcher.options.effort = None;
+                    active.picker.set_error("Effort reset for this model");
+                }
+            }
+            3 => {
+                self.launcher.options.effort =
+                    i.checked_sub(1).map(|j| self.launcher.efforts()[j].clone());
+            }
+            _ => return,
+        }
+        self.workdir_generation = self.workdir_generation.wrapping_add(1);
+        self.launcher.page = None;
+        if matches!(code, KeyCode::Char(_)) {
+            let choices = self.choices();
+            self.focus_setting(
+                (row + 1..4)
+                    .find(|r| !choices[*r].is_empty() || (*r == 2 && self.launcher.loading)),
+            );
         }
     }
 
@@ -491,32 +545,31 @@ impl App {
         };
         let loading = self.operations.contains(COMPLETE)
             || self.operations.contains(&self.recent_dirs_operation(host));
-        active.picker.draw_popup(frame, search, Some(loading));
+        let settings_active = self.launcher.focus.is_some();
+        active.picker.draw_popup(
+            frame,
+            search,
+            Some(super::picker::DirectoryHints {
+                loading,
+                settings_active,
+            }),
+        );
         clear_overlay(frame, settings);
         let accent = Style::default()
             .fg(crate::config::get().colors.ui.title_fg)
             .bold();
         let dim = Style::default().dim();
         let colors = &crate::config::get().colors;
-        let hotkey = Style::default().fg(colors.ui.attention_fg).bold();
-        let border = Block::default()
-            .borders(Borders::ALL)
-            .border_style(if self.launcher.focus.is_some() {
-                accent
-            } else {
-                Style::default()
-            })
-            .title(format!(
-                " {} · {} · {} ",
-                if self.launcher.focus.is_some() {
-                    "Settings"
-                } else {
-                    "Ctrl-o settings"
-                },
-                host.0,
-                agent.label()
-            ));
-        let border = if self.launcher.focus.is_some()
+        let border = Block::default().borders(Borders::ALL);
+        let border = if settings_active {
+            border.border_style(accent)
+        } else {
+            border.title(
+                Line::styled(" Ctrl-o focus ", Style::default().fg(Color::DarkGray))
+                    .right_aligned(),
+            )
+        };
+        let border = if settings_active
             && self
                 .launcher
                 .inventory
@@ -531,38 +584,33 @@ impl App {
         let body = border.inner(settings);
         frame.render_widget(border, settings);
         if body.width != self.launcher.width {
-            self.launcher.page = 0;
+            self.launcher.page = None;
         }
         self.launcher.width = body.width;
         let agents = self.enabled_harnesses();
-        let selected = [
-            choices[0].iter().position(|h| h == &host.0),
-            agents.iter().position(|a| a == agent),
-            Some(self.launcher.model().map_or(0, |i| i + 1)),
-            Some(
-                self.launcher
-                    .options
-                    .effort
-                    .as_ref()
-                    .and_then(|v| self.launcher.efforts().iter().position(|e| e == v))
-                    .map_or(0, |i| i + 1),
-            ),
-        ];
+        let selected = self.selected_settings(&choices, &agents);
         let mut lines = Vec::new();
         let gap = body.height.saturating_sub(5) as usize;
         for (r, label) in ["Host", "Harness", "Model", "Effort"].iter().enumerate() {
             let focused = self.launcher.focus == Some(r);
-            let mut line = Line::from(Span::styled(
-                format!("{}{} {label:<8} ", if focused { "›" } else { " " }, r + 1),
-                if focused { accent.reversed() } else { accent },
-            ));
+            let mut line = Line::from(vec![
+                Span::styled(if focused { "›" } else { " " }, accent),
+                shortcut((b'1' + r as u8) as char, settings_active),
+                Span::styled(
+                    format!(" {label:<8} "),
+                    if focused { accent.reversed() } else { accent },
+                ),
+            ]);
             let options = &choices[r];
 
             let size = self.per_page(r, options);
             let pages = options.len().div_ceil(size);
             let selected_idx = selected[r];
             let page = if focused {
-                self.launcher.page.min(pages.saturating_sub(1))
+                self.launcher
+                    .page
+                    .unwrap_or(selected_idx.unwrap_or(0) / size)
+                    .min(pages.saturating_sub(1))
             } else {
                 selected_idx.unwrap_or(0) / size
             };
@@ -580,15 +628,16 @@ impl App {
                         .any(|m| !m.efforts.is_empty())
                 {
                     "Default · choose a model first".into()
+                } else if self.launcher.reason.is_empty() {
+                    "Default".into()
                 } else {
                     format!("Default · {}", self.launcher.reason)
                 }));
             } else {
                 for (j, value) in options.iter().enumerate().skip(page * size).take(size) {
-                    line.push_span(Span::styled(
-                        format!("  {} ", KEYS.as_bytes()[j % size] as char),
-                        hotkey,
-                    ));
+                    line.push_span("  ");
+                    line.push_span(shortcut(KEYS.as_bytes()[j % size] as char, focused));
+                    line.push_span(" ");
                     let style = if Some(j) == selected_idx {
                         Style::default().bold().reversed()
                     } else {
@@ -639,7 +688,8 @@ impl App {
         if let Some(r) = self.launcher.focus
             && let Some(i) = selected[r]
             && let Some(value) = choices[r].get(i)
-            && i / self.per_page(r, &choices[r]) != self.launcher.page
+            && let Some(page) = self.launcher.page
+            && i / self.per_page(r, &choices[r]) != page
             && settings.height > 1
         {
             frame.render_widget(

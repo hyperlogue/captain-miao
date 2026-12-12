@@ -92,9 +92,12 @@ fill the highlighted directory with a trailing slash and keep typing.
 and focus Host. If your terminal cannot distinguish Ctrl-number keys,
 highlight a directory with the arrows and press `Ctrl-o`.
 
-`Ctrl-o` switches between search and settings. In settings, jump to
-Host, Harness, Model or Effort with `1`–`4`. Use the letter beside a choice
-(`qwerasdf`) to select it and advance. The brackets `[` and `]` change pages.
+`Ctrl-o` switches between search and settings. Settings shows yellow row
+and directory numbers, with shortcut letters on the focused row. Jump to
+Host, Harness, Model or Effort with `1`–`4`. Use ↑/↓, `k`/`j` or
+`Ctrl-p`/`Ctrl-n` to move between rows. Use ←/→, `h`/`l` or
+`Ctrl-b`/`Ctrl-f` to change the selection and stay on the row.
+A shortcut letter (`qwerasdf`) selects and advances. `[` and `]` change pages.
 `Enter` launches from either pane. `Esc` returns to search, then closes the
 launcher.
 
@@ -105,7 +108,9 @@ that support worktrees, press `Ctrl-g`, optionally type a name, then press
 On a pooled local or SSH host running a Tower daemon with
 `session.launch-options.v1`, the launcher shows installed harnesses in
 preference order. Select a model to see its supported effort levels.
-Claude Code uses aliases and Codex uses the host’s model catalog.
+Tower reads the host’s model catalogs for Claude Code and Codex.
+Claude Code shows versioned names when its local catalog is available.
+Rows with no selectable options show `Default`.
 Changing host or harness clears both overrides. Older daemons and direct
 local launches use the harness defaults.
 

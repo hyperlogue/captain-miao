@@ -177,6 +177,19 @@ fn find_cell(buf: &ratatui::buffer::Buffer, needle: &str) -> Option<(u16, u16)> 
     None
 }
 
+fn launcher_selection(d: &mut TestDashboard, label: &str) -> bool {
+    d.render();
+    let buf = d.terminal.backend().buffer();
+    buf.content.iter().enumerate().any(|(i, cell)| {
+        cell.modifier.contains(ratatui::style::Modifier::REVERSED)
+            && label.chars().enumerate().all(|(j, c)| {
+                buf.content
+                    .get(i + j)
+                    .is_some_and(|cell| cell.symbol() == c.to_string())
+            })
+    })
+}
+
 // =============================================================================
 // Mock builders
 // =============================================================================
@@ -2491,13 +2504,13 @@ fn workdir_picker_ctrl_t_overrides_backend_for_this_launch() {
     // the popup's own settings line.
     d.press(KeyCode::Char('O'));
     assert_eq!(d.app.input_mode, InputMode::Picker);
-    assert!(d.render().contains("· local · Claude"));
+    assert!(launcher_selection(&mut d, "Claude"));
 
     // Ctrl-t flips the backend for this launch only — the settings line
     // follows, the persistent default does not.
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-    assert!(d.render().contains("· local · Codex"));
+    assert!(launcher_selection(&mut d, "Codex"));
     assert_eq!(d.app.new_session_agent, AgentKind::Claude);
 
     // Submitting a free-form path launches with the overridden backend.
@@ -2574,10 +2587,7 @@ fn workdir_picker_ctrl_t_cycles_every_enabled_agent_in_order() {
                 panic!("expected the workdir picker");
             };
             assert_eq!(agent, expected, "Ctrl-T skipped an enabled agent");
-            assert!(
-                d.render()
-                    .contains(&format!("· local · {}", expected.label()))
-            );
+            assert!(launcher_selection(&mut d, expected.label()));
             assert_eq!(d.app.new_session_agent, enabled[0]);
         }
     }
@@ -2717,7 +2727,7 @@ fn workdir_picker_names_the_worktree() {
     let out = d.render();
     assert!(out.contains("feature-auth"), "{out}");
     assert!(
-        out.contains("· local · Claude"),
+        launcher_selection(&mut d, "Claude"),
         "Ctrl-t must not switch agent mid-name: {out}"
     );
 
@@ -2771,7 +2781,7 @@ fn workdir_picker_hides_worktrees_for_an_agent_without_them() {
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
     let out = d.render();
-    assert!(out.contains("· local · Codex"));
+    assert!(launcher_selection(&mut d, "Codex"));
     assert!(
         out.contains("Worktree   Unavailable"),
         "disarmed on switch: {out}"
@@ -2808,13 +2818,13 @@ fn workdir_picker_defaults_to_local_host() {
     d.set_sessions(vec![session(1, "/home/test/a", SessionStatus::Idle)]);
 
     d.press(KeyCode::Char('O'));
-    assert!(d.render().contains("· local · Claude"));
+    assert!(launcher_selection(&mut d, "Claude"));
     // With only the local host configured, Ctrl-h is a harmless no-op (no
     // remote to cycle to) and the host row stays on local.
     d.app
         .handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
     let out = d.render();
-    assert!(out.contains("· local · Claude"), "{out}");
+    assert!(launcher_selection(&mut d, "Claude"), "{out}");
     assert!(out.contains("Host") && out.contains("local"), "{out}");
 
     for c in "/tmp/x".chars() {
@@ -3046,6 +3056,7 @@ fn launcher_reflows_without_hiding_controls() {
     for width in [80, 120] {
         let mut d = TestDashboard::new(width, 24);
         d.press(KeyCode::Char('O'));
+        d.press_ctrl(KeyCode::Char('o'));
         let out = d.render();
         let row = |s: &str| {
             out.lines()
@@ -6847,7 +6858,10 @@ fn workdir_picker_starts_with_the_focused_sessions_agent_and_host() {
             super::PickerKind::Workdir { agent: AgentKind::Codex, host: chosen, worktree: None, .. }
             if chosen == &host));
         let out = d.render();
-        assert!(out.contains(&format!("· {} · Codex", host.0)), "{out}");
+        assert!(
+            launcher_selection(&mut d, &host.0) && launcher_selection(&mut d, "Codex"),
+            "{out}"
+        );
         assert_eq!(out.matches("~/beta").count(), 1);
         assert_eq!(d.app.new_session_agent, AgentKind::Claude);
         assert_eq!(d.app.default_host_or_local(), HostId("cloud".into()));
