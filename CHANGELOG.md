@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-12
+
+**This is the last release to support `miao-server`. The next release will support only Tower.** Follow the [migration guide and discussion](https://github.com/hyperlogue/captain-miao/issues/13) before upgrading beyond v0.19.0.
+
+### New
+
+- **Session launcher** brings directory search, host, harness, model, effort and worktree settings into one popup under `O`.
+- **Directory search** shows live suggestions, including hidden folders, with `Tab` to complete a path and `Ctrl-1` through `Ctrl-6` to pick a visible result.
+- **Launch settings** open with `Ctrl-O` and support arrow keys, `hjkl` and direct shortcuts for each choice.
+- **Model and effort** start from the focused session’s choices when a compatible Tower daemon offers them, with `Ctrl-Y` and `Ctrl-R` to cycle and `m` in settings to hide models.
+- **SSH hosts** can opt into Tower individually for session management, resume history, host metrics and Git operations.
+- **Git push reviews** list the outgoing commits and destination on supported Tower hosts.
+
+### Fixed
+
+- **Session resume** focuses or reattaches to a running Tower conversation instead of opening a duplicate.
+- **Codex restarts** wait for Tower to release the previous session before reopening the conversation.
+- **Session timestamps** stay intact when Tower reconnects, and rows with equal rankings keep a stable order.
+- **Git sync status** checks the configured upstream on Tower hosts when you open the detail panel.
+
 ## [0.18.0] - 2026-11-20
 
 Thanks to @bwets for reporting the Distrobox launch issue and suggesting a wrapper ([#11](https://github.com/hyperlogue/captain-miao/issues/11)).
@@ -948,7 +968,8 @@ cut. 0.2.0 is the first version published as a complete set.)
 - **Linux binaries are glibc builds** (built against glibc 2.35, so Ubuntu
   22.04+, Debian 12+, RHEL 9+). musl/Alpine needs a source build.
 
-[Unreleased]: https://github.com/hyperlogue/captain-miao/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/hyperlogue/captain-miao/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/hyperlogue/captain-miao/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hyperlogue/captain-miao/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/hyperlogue/captain-miao/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/hyperlogue/captain-miao/compare/v0.16.0...v0.17.0
