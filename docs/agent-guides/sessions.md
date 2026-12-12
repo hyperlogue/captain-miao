@@ -89,9 +89,14 @@ owns the local side and the record-to-row mapping both sides use;
   below `tower/` in the state root; the launcher removes its own on exit.
 - A pin is a Tower tag on those sessions, not a `session-flags.json` entry.
   Follow-up is Tower's `needs_attention`: the daemon raises it on its own
-  transitions (a finished turn, a wait, an error, an unrequested exit) and
-  miao only clears it (`session.attention.clear`), so turning it on by hand
-  has no effect on a Tower session.
+  transitions (a finished turn, a wait, an error, an unrequested exit), and
+  miao raises it by hand with `session.attention.raise`
+  (`sessions.attention-raise.v1`) and clears it with
+  `session.attention.clear`. The session's next start of work also clears it.
+  A daemon without that capability refuses a new mark, which the dashboard
+  reports as an error; a write carrying a follow-up the daemon raised itself
+  still succeeds. Until the linked Tower crates can raise attention,
+  direct-local Tower sessions refuse a new mark the same way.
 - Under pooled-localhost, this machine's `RemoteBackend` holds a local
   `TowerLink` (`RemoteBackend::connect_this_machine`) that reaches this
   machine's Tower socket directly and runs the same CLI through `/bin/sh` and
@@ -104,7 +109,7 @@ owns the local side and the record-to-row mapping both sides use;
   reconnect epoch and session mirror. One connection carries the subscription and host
   calls. A daemon predating `requests.concurrent.v1` pauses events during a call.
   Miao retries an unsent request once. If a sent request loses its reply,
-  Miao can repeat an agent lookup, kill, tag patch or attention clear.
+  Miao can repeat an agent lookup, kill, tag patch, attention clear or raise.
   It sends a session reservation only once because the first call may have succeeded.
   A plain resume that receives `already_managed` looks up the returned Tower ID
   with `agent.get`. A matching, attachable Tower terminal can reuse its window.

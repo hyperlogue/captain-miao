@@ -40,7 +40,7 @@ const RESUME: &str = "--tower-resume";
 const FORK: &str = "--tower-fork";
 
 /// The tag that holds a session's pin. Follow-up is Tower's own
-/// `needs_attention`, which the daemon raises and only a client clears.
+/// `needs_attention`.
 pub(crate) const PINNED: &str = "pinned";
 
 pub(crate) fn enabled() -> bool {
@@ -482,9 +482,10 @@ pub(crate) fn stop(key: &SessionKey) -> Option<io::Result<()>> {
     }
 }
 
-/// Stores `flags` on the session `key` names: the pin as a tag, and a
-/// cleared follow-up as an acknowledged attention. Tower alone raises
-/// attention. Returns false when Tower runs no such session.
+/// Stores `flags` on the session `key` names: the pin as a tag, and the
+/// follow-up as its attention. The linked Tower can only acknowledge
+/// attention, so a follow-up it has not raised itself is refused. Returns
+/// false when Tower runs no such session.
 pub(crate) fn set_flags(key: &SessionKey, flags: SessionFlags) -> io::Result<bool> {
     if !has_records() {
         return Ok(false);
@@ -495,7 +496,13 @@ pub(crate) fn set_flags(key: &SessionKey, flags: SessionFlags) -> io::Result<boo
     };
     let (mut add, mut remove) = (Vec::new(), Vec::new());
     if flags.pinned { &mut add } else { &mut remove }.push(PINNED.to_string());
-    local.patch_tags(&id, &add, &remove, !flags.follow_up)?;
+    let record = local.patch_tags(&id, &add, &remove, !flags.follow_up)?;
+    if flags.follow_up && !record.needs_attention {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this build's Tower cannot mark a session as needing input",
+        ));
+    }
     Ok(true)
 }
 

@@ -108,7 +108,7 @@ impl App {
         self.start_operation(key.clone(), String::new(), None, future, apply);
     }
 
-    pub(super) fn poll_operations(&mut self) -> bool {
+    pub(crate) fn poll_operations(&mut self) -> bool {
         let mut ready = Vec::new();
         for (key, pending) in &mut self.operations.pending {
             match pending.reply.try_recv() {

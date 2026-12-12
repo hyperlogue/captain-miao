@@ -22,6 +22,7 @@
 //! the legacy backend can also follow an existing Tower alongside their pool.
 
 pub(crate) const LAUNCH_OPTIONS: &str = "session.launch-options.v1";
+const ATTENTION_RAISE: &str = "sessions.attention-raise.v1";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Overrides {
@@ -718,17 +719,32 @@ impl TowerLink {
                     .error(format!("Tower could not tag {id}: {failure}"))
             })
             .is_ok();
-        // Tower alone raises attention, so only a cleared follow-up is sent.
-        let acknowledged = flags.follow_up
+        // A pin write carries the follow-up the row already shows, which a
+        // Tower that cannot raise attention has raised itself.
+        let raised = || {
+            self.rows
+                .lock()
+                .unwrap()
+                .get(id)
+                .and_then(|row| row.state.flags)
+                .is_some_and(|served| served.follow_up)
+        };
+        let (method, verb) = if flags.follow_up {
+            ("session.attention.raise", "raise")
+        } else {
+            ("session.attention.clear", "clear")
+        };
+        let attended = (flags.follow_up && !self.supports(ATTENTION_RAISE) && raised())
             || self
-                .rpc("session.attention.clear", serde_json::json!({"id": id}))
+                .rpc(method, serde_json::json!({"id": id}))
                 .await
                 .inspect_err(|failure| {
-                    self.log
-                        .error(format!("Tower could not clear {id}'s attention: {failure}"))
+                    self.log.error(format!(
+                        "Tower could not {verb} {id}'s attention: {failure}"
+                    ))
                 })
                 .is_ok();
-        tagged && acknowledged
+        tagged && attended
     }
 
     /// Repeat an unsent request once. After delivery, only idempotent
@@ -755,6 +771,7 @@ impl TowerLink {
                 | "session.kill"
                 | "session.tags.patch"
                 | "session.attention.clear"
+                | "session.attention.raise"
         );
         let mut retried = false;
         loop {
@@ -782,6 +799,7 @@ impl TowerLink {
                     Some(tower_protocol::ConversationListParams::MODE_CAPABILITY)
                 }
                 "checkout.resolve" => Some(tower_protocol::CHECKOUT_RESOLVE_CAPABILITY),
+                "session.attention.raise" => Some(ATTENTION_RAISE),
                 "vcs.prepare" | "vcs.execute"
                     if params.pointer("/auth/kind").and_then(|v| v.as_str())
                         == Some("ssh_agent") =>
@@ -2888,6 +2906,110 @@ esac
                 .await
         );
         assert!(legacy_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_mark_raises_tower_attention_and_survives_its_next_push() {
+        use crate::app::{App, Cursor, SessionFlag};
+        use crate::backend::{Backend, ConnState, RemoteBackend, Transport};
+
+        async fn settle(app: &mut App, what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while !app.poll_operations() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let tower = MockTower::start(vec![], vec![], &[]);
+        tower.replies.lock().unwrap().insert(
+            "hello",
+            serde_json::json!({"result": {
+                "protocol_version": tower_protocol::PROTOCOL_VERSION,
+                "capabilities": [ATTENTION_RAISE],
+            }}),
+        );
+        let link = tower.link();
+        let mut served = record("ag-1", "idle", "owned");
+        served["needs_attention"] = false.into();
+        let push = |record: &serde_json::Value| {
+            link.apply(
+                Event::Record(Box::new(serde_json::from_value(record.clone()).unwrap())),
+                &mut HashMap::new(),
+            );
+        };
+        push(&served);
+
+        let (mut remote, _, legacy_requests) = RemoteBackend::build(
+            &Transport::LocalSocket(Default::default()),
+            link.host.clone(),
+        );
+        Arc::get_mut(&mut remote).unwrap().tower = Some(link.clone());
+        remote.simulate_link_for_tests(ConnState::Connected, true);
+        let mut app = App::new();
+        app.capabilities.floating_sessions = true;
+        app.backends.push(Backend::Remote(remote.clone()));
+        app.reload_sessions();
+        app.mark_dirty(Cursor::Top);
+        let key = app.selected_key().unwrap();
+        assert!(!app.flags_of(&key).follow_up);
+
+        app.toggle_session_flag(SessionFlag::FollowUp);
+        settle(&mut app, "dashboard follow-up mark").await;
+        assert!(legacy_requests.is_empty());
+        assert_eq!(tower.calls("session.attention.raise"), 1);
+        assert_eq!(tower.calls("session.attention.clear"), 0);
+        let raised = tower
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request["method"] == "session.attention.raise")
+            .cloned()
+            .unwrap();
+        assert_eq!(raised["params"], serde_json::json!({"id": "ag-1"}));
+
+        served["needs_attention"] = true.into();
+        served["revision"] = 2.into();
+        push(&served);
+        app.reload_sessions();
+        assert!(app.flags_of(&key).follow_up, "Tower's push keeps the mark");
+
+        app.toggle_session_flag(SessionFlag::FollowUp);
+        settle(&mut app, "dashboard follow-up clear").await;
+        assert_eq!(tower.calls("session.attention.clear"), 1);
+        assert_eq!(tower.calls("session.attention.raise"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tower_that_cannot_raise_attention_refuses_a_new_follow_up() {
+        let tower = MockTower::start(vec![], vec![], &[]);
+        let link = tower.link();
+        let mut served = record("ag-1", "idle", "owned");
+        served["needs_attention"] = false.into();
+        link.apply(
+            Event::Snapshot(vec![serde_json::from_value(served).unwrap()]),
+            &mut HashMap::new(),
+        );
+        let follow_up = SessionFlags {
+            pinned: true,
+            follow_up: true,
+        };
+        assert!(!link.set_flags("ag-1", follow_up).await);
+        assert_eq!(tower.calls("session.attention.raise"), 0);
+
+        link.apply(
+            Event::Snapshot(vec![
+                serde_json::from_value(record("ag-1", "idle", "owned")).unwrap(),
+            ]),
+            &mut HashMap::new(),
+        );
+        assert!(
+            link.set_flags("ag-1", follow_up).await,
+            "pinning a row Tower raised itself"
+        );
+        assert_eq!(tower.calls("session.attention.raise"), 0);
+        assert_eq!(tower.calls("session.tags.patch"), 2);
     }
 
     #[tokio::test]
