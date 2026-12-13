@@ -81,7 +81,10 @@ On macOS, system wake or network changes trigger an immediate connection check.
 The check waits three seconds before reconnecting stalled links.
 Recovery requires active Wi-Fi or VPN.
 
-The `O` popup opens with directory search focused. Type to filter recent
+The `O` popup opens with directory search focused. Each numbered result
+shows the directory name first and its parent path alongside. A chevron
+marks keyboard focus. When focus moves to settings, a dot marks the
+directory where `Enter` will start the session. Type to filter recent
 paths and see matching folders from the selected host. A loading indicator
 appears while results are pending. Use ↑ and ↓ to scroll. Press `Tab` to
 fill the highlighted directory with a trailing slash and keep typing.
@@ -93,8 +96,9 @@ and focus Host. If your terminal cannot distinguish Ctrl-number keys,
 highlight a directory with the arrows and press `Ctrl-o`.
 
 `Ctrl-o` switches between search and settings. Settings shows yellow row
-and directory numbers, with shortcut letters on the focused row. Jump to
-Host, Harness, Model or Effort with `1`–`4`. Use ↑/↓, `k`/`j` or
+numbers and shortcut letters on the focused row. Bold values mark the
+current selections. Jump to Host, Harness, Model or Effort with `1`–`4`.
+Use ↑/↓, `k`/`j` or
 `Ctrl-p`/`Ctrl-n` to move between rows. Use ←/→, `h`/`l` or
 `Ctrl-b`/`Ctrl-f` to change the selection and stay on the row.
 A shortcut letter (`qwerasdf`) selects and advances. `[` and `]` change pages.

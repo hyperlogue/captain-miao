@@ -529,11 +529,6 @@ pub(in crate::app) struct Picker {
     pub item_spacing: u16,
 }
 
-pub(super) struct DirectoryHints {
-    pub loading: bool,
-    pub settings_active: bool,
-}
-
 impl Picker {
     pub fn new(title: impl Into<String>, items: Vec<PickerItem>) -> Self {
         Self {
@@ -692,16 +687,48 @@ impl Picker {
         }
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect) {
-        self.draw_popup(frame, area, None);
+    pub(super) fn draw_input(&self, frame: &mut Frame, area: Rect, count: Option<(usize, usize)>) {
+        let prompt_style = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+        let dim = Style::default().add_modifier(Modifier::DIM);
+        // Reverse video lets the terminal theme supply a contrasting cursor.
+        let cursor_style = if self.inactive_input {
+            Style::default()
+        } else {
+            Style::default().reversed()
+        };
+        let mut search_line = Line::from(Span::styled("/ ", prompt_style));
+        if self.input.is_empty() {
+            if self.free_input {
+                search_line.push_span(Span::styled(" ", cursor_style));
+            }
+            search_line.push_span(Span::styled(&self.placeholder[..], dim));
+        } else {
+            let (before, rest) = self.input.text().split_at(self.input.cursor());
+            let (at, after) = match rest.chars().next() {
+                Some(c) => rest.split_at(c.len_utf8()),
+                None => (" ", ""),
+            };
+            search_line.push_span(before);
+            search_line.push_span(Span::styled(at, cursor_style));
+            search_line.push_span(after);
+            if let Some((visible, total)) = count {
+                search_line.push_span(Span::styled(format!("   {visible}/{total}"), dim));
+            }
+        }
+        // Keep the insertion point in view in the launcher.
+        let mut input = Paragraph::new(search_line);
+        if self.free_input {
+            use unicode_width::UnicodeWidthStr;
+            let x = self.input.text()[..self.input.cursor()].width() + 3;
+            let offset = x.saturating_sub(area.width as usize);
+            input = input.scroll((0, offset.min(u16::MAX as usize) as u16));
+        }
+        frame.render_widget(input, area);
     }
 
-    pub(super) fn draw_popup(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        directory: Option<DirectoryHints>,
-    ) {
+    pub fn draw(&self, frame: &mut Frame, area: Rect) {
         let (w, h) = self.size_percent;
         let popup = centered_rect(w, h, area);
         clear_overlay(frame, popup);
@@ -727,31 +754,6 @@ impl Picker {
             false => Block::default()
                 .borders(Borders::ALL)
                 .title(format!(" {} ({counter}) ", self.title)),
-        };
-        let block = if let Some(hints) = &directory {
-            let accent = Style::default().fg(crate::config::get().colors.ui.title_fg);
-            let block =
-                block.title_bottom(Line::from(" Ctrl-1…6 select   Tab complete ").right_aligned());
-            let block = if self.inactive_input {
-                block
-            } else {
-                block.border_style(accent)
-            };
-            if hints.loading {
-                block.title(
-                    Line::styled(
-                        " Loading… ",
-                        Style::default()
-                            .fg(crate::config::get().colors.ui.attention_fg)
-                            .bold(),
-                    )
-                    .right_aligned(),
-                )
-            } else {
-                block
-            }
-        } else {
-            block
         };
         let mut inner = block.inner(popup);
         frame.render_widget(block, popup);
@@ -810,62 +812,12 @@ impl Picker {
             ])
             .split(inner);
 
-        let prompt_style = Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD);
         let dim = Style::default().add_modifier(Modifier::DIM);
-        let search_line = if self.input.is_empty() {
-            Line::from(vec![
-                Span::styled("/ ", prompt_style),
-                Span::styled(self.placeholder.clone(), dim),
-            ])
-        } else {
-            let text = self.input.text();
-            let cursor = self.input.cursor();
-            let before: String = text[..cursor].to_string();
-            let at: String = text[cursor..]
-                .chars()
-                .next()
-                .map(|c| c.to_string())
-                .unwrap_or_default();
-            let after: String = if at.is_empty() {
-                String::new()
-            } else {
-                text[cursor + at.len()..].to_string()
-            };
-            // Render the cursor with `Modifier::REVERSED` so the terminal's own
-            // theme picks the fg/bg combo — hardcoding colors breaks on themes
-            // where e.g. `white` maps to a near-black shade.
-            let reversed = if self.inactive_input {
-                Style::default()
-            } else {
-                Style::default().add_modifier(Modifier::REVERSED)
-            };
-            let cursor_span = if at.is_empty() {
-                Span::styled(" ", reversed)
-            } else {
-                Span::styled(at, reversed)
-            };
-            let mut spans = vec![
-                Span::styled("/ ", prompt_style),
-                Span::raw(before),
-                cursor_span,
-                Span::raw(after),
-            ];
-            if directory.is_none() && !self.items.is_empty() {
-                spans.push(Span::styled(format!("   {visible}/{total}"), dim));
-            }
-            Line::from(spans)
-        };
-        // Keep the insertion point in view in the split launcher.
-        let mut input = Paragraph::new(search_line);
-        if self.free_input {
-            use unicode_width::UnicodeWidthStr;
-            let x = self.input.text()[..self.input.cursor()].width() + 3;
-            let offset = x.saturating_sub(chunks[0].width as usize);
-            input = input.scroll((0, offset.min(u16::MAX as usize) as u16));
-        }
-        frame.render_widget(input, chunks[0]);
+        self.draw_input(
+            frame,
+            chunks[0],
+            (!self.items.is_empty()).then_some((visible, total)),
+        );
 
         // Spacer line (chunks[1]) doubles as the error slot.
         if let Some(err) = &self.error {
@@ -878,9 +830,6 @@ impl Picker {
 
         let list_area = chunks[2];
         if visible == 0 {
-            if directory.is_some_and(|h| h.loading) {
-                return;
-            }
             let msg = if self.loading {
                 "Loading…"
             } else if total == 0 && !self.items.iter().any(|item| item.hidden) {
@@ -939,34 +888,11 @@ impl Picker {
             let is_sel = i == sel;
             let width = title_width.saturating_sub(2 + prefix_slot);
             let title = item.primary.trim();
-            let title_text = if self.free_input && title.width() > width {
-                // Sibling directories share their prefix. Preserve the stem
-                // even when the settings pane leaves little room for paths.
-                use unicode_segmentation::UnicodeSegmentation;
-                let mut remaining = width.saturating_sub(1);
-                let mut start = title.len();
-                for (idx, cluster) in title.grapheme_indices(true).rev() {
-                    let Some(next) = remaining.checked_sub(cluster.width()) else {
-                        break;
-                    };
-                    remaining = next;
-                    start = idx;
-                }
-                format!("…{}", &title[start..])
-            } else {
-                truncate_str(title, width)
-            };
+            let title_text = truncate_str(title, width);
             let mut spans: Vec<Span> = Vec::with_capacity(4);
             if is_sel {
                 spans.push(Span::styled("\u{276F} ", chevron_style));
             } else {
-                spans.push(Span::raw("  "));
-            }
-            if let Some(hints) = &directory {
-                spans.push(super::launcher::shortcut(
-                    (b'1' + (i - start) as u8) as char,
-                    hints.settings_active,
-                ));
                 spans.push(Span::raw("  "));
             }
             if prefix_slot > 0 {

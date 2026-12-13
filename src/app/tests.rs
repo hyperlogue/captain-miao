@@ -181,7 +181,8 @@ fn launcher_selection(d: &mut TestDashboard, label: &str) -> bool {
     d.render();
     let buf = d.terminal.backend().buffer();
     buf.content.iter().enumerate().any(|(i, cell)| {
-        cell.modifier.contains(ratatui::style::Modifier::REVERSED)
+        cell.fg == crate::config::get().colors.ui.title_fg
+            && cell.modifier.contains(ratatui::style::Modifier::BOLD)
             && label.chars().enumerate().all(|(j, c)| {
                 buf.content
                     .get(i + j)
@@ -2667,7 +2668,7 @@ fn workdir_picker_ctrl_g_arms_a_worktree_for_this_launch() {
     assert_eq!(d.app.input_mode, InputMode::Picker);
     let out = d.render();
     assert!(out.contains("Ctrl-g"), "footer should offer the key: {out}");
-    assert!(out.contains("Worktree   Off"), "off by default: {out}");
+    assert!(out.contains("Worktree  Off"), "off by default: {out}");
 
     // Ctrl-w is readline delete-previous-word on the path input — which is why
     // the toggle isn't spelled with the obvious mnemonic. Pinned here as well
@@ -2757,7 +2758,7 @@ fn workdir_picker_esc_while_naming_disarms_the_worktree() {
     d.press(KeyCode::Esc);
     assert_eq!(d.app.input_mode, InputMode::Picker, "picker stays open");
     let out = d.render();
-    assert!(out.contains("Worktree   Off"), "disarmed: {out}");
+    assert!(out.contains("Worktree  Off"), "disarmed: {out}");
 
     match d.press(KeyCode::Enter) {
         Some(Action::NewSessionSplit { worktree, .. }) => assert_eq!(worktree, None),
@@ -2783,7 +2784,7 @@ fn workdir_picker_hides_worktrees_for_an_agent_without_them() {
     let out = d.render();
     assert!(launcher_selection(&mut d, "Codex"));
     assert!(
-        out.contains("Worktree   Unavailable"),
+        out.contains("Worktree  Unavailable"),
         "disarmed on switch: {out}"
     );
     assert!(!out.contains("Ctrl-g"), "hint hidden for Codex: {out}");
@@ -2841,7 +2842,11 @@ fn workdir_search_and_resume_have_distinct_titles() {
     let mut d = TestDashboard::new(120, 30);
     d.set_sessions(vec![session(1, "/home/test/a", SessionStatus::Idle)]);
     d.press(KeyCode::Char('O'));
-    assert!(d.render().contains("Search directory (1 of 1)"));
+    let view = d.render();
+    assert!(
+        view.contains("New session") && view.contains("1/1"),
+        "{view}"
+    );
     d.press(KeyCode::Esc);
     d.app
         .open_resume_picker(crate::state::HostId::local(), Vec::new());
@@ -3053,7 +3058,7 @@ fn resume_picker_scopes_ownership_to_the_agent_conversation_and_host() {
 
 #[test]
 fn launcher_reflows_without_hiding_controls() {
-    for width in [80, 120] {
+    for width in [64, 80, 120] {
         let mut d = TestDashboard::new(width, 24);
         d.press(KeyCode::Char('O'));
         d.press_ctrl(KeyCode::Char('o'));
@@ -3065,7 +3070,8 @@ fn launcher_reflows_without_hiding_controls() {
         };
         assert!(row("Type a path") < row("1 Host") && row("1 Host") < row("2 Harness"));
         assert!(row("2 Harness") < row("3 Model") && row("4 Effort") < row("Worktree"));
-        assert!(out.lines().last().unwrap().contains("Ctrl-o"));
+        assert!(row("Worktree") < row("Ctrl-o search"));
+        assert_eq!(out.matches("Ctrl-o").count(), 1);
     }
 }
 
@@ -6862,7 +6868,13 @@ fn workdir_picker_starts_with_the_focused_sessions_agent_and_host() {
             launcher_selection(&mut d, &host.0) && launcher_selection(&mut d, "Codex"),
             "{out}"
         );
-        assert_eq!(out.matches("~/beta").count(), 1);
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.contains("beta") && l.contains("~/"))
+                .count(),
+            1,
+            "{out}"
+        );
         assert_eq!(d.app.new_session_agent, AgentKind::Claude);
         assert_eq!(d.app.default_host_or_local(), HostId("cloud".into()));
     }

@@ -5776,9 +5776,8 @@ impl App {
             .filter(|cwd| !cwd.is_empty())
             .map(|cwd| self.shorten_path(&cwd).into_owned());
         let session_dir = cwd.clone().map(|cwd| (host.clone(), cwd));
-        let picker = Picker::new("Search directory", Vec::new())
+        let picker = Picker::new("New session", Vec::new())
             .with_placeholder("Type a path or pick a recent one…")
-            .with_size(100, 100)
             .with_free_input(true);
         self.picker = Some(ActivePicker {
             picker,
@@ -5807,20 +5806,12 @@ impl App {
         self.input_mode = InputMode::Picker;
     }
 
-    /// Build picker items for a list of cwds. The strings are already in the
-    /// host-canonical `~` form (§3) — the wire *is* the display form — so there
-    /// is nothing to collapse and no host `$HOME` to know. Directory marks now
-    /// key on that same form, which is why the same repo path on two machines
-    /// shares its icon.
-    fn workdir_item(&self, cwd: &str) -> PickerItem {
-        let mut item = PickerItem::new(cwd.to_string())
+    // Keep the full host-canonical path for filtering and submission. Only
+    // the launcher renderer splits it into a name and a parent directory.
+    fn workdir_item(cwd: &str) -> PickerItem {
+        PickerItem::new(cwd.to_string())
             .with_filter_text(format!("{cwd}/"))
-            .with_payload(cwd.to_string());
-        if self.directory_marks.contains_key(cwd.trim_end_matches('/')) {
-            let (icon, color, _) = self.effective_dir_mark(cwd);
-            item = item.with_prefix(icon, color);
-        }
-        item
+            .with_payload(cwd.to_string())
     }
 
     /// Recents plus the typed path, ranked by match quality then recency.
@@ -5848,7 +5839,7 @@ impl App {
                 } else {
                     workdir_match_quality(typed, cwd) * 1000 + recency
                 };
-                self.workdir_item(cwd).with_score(score)
+                Self::workdir_item(cwd).with_score(score)
             })
             .collect();
 
@@ -5872,7 +5863,7 @@ impl App {
                 } else {
                     0
                 };
-                items.push(self.workdir_item(&path).with_score(score));
+                items.push(Self::workdir_item(&path).with_score(score));
             }
         }
 
@@ -5914,7 +5905,7 @@ impl App {
         for path in &self.launcher.matches {
             let dir = path.trim_end_matches('/');
             if seen.insert(dir.to_owned()) {
-                let mut item = self.workdir_item(dir);
+                let mut item = Self::workdir_item(dir);
                 item.primary.push('/');
                 items.push(item);
             }

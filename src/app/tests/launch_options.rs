@@ -180,7 +180,9 @@ fn long_directory_siblings_stay_distinguishable_in_split_view() {
     d.press(KeyCode::Char('O'));
     let out = d.render();
     assert!(
-        out.contains("packages/alpha") && out.contains("packages/beta"),
+        ["alpha", "beta"].iter().all(|name| out
+            .lines()
+            .any(|line| line.contains(name) && line.contains(base))),
         "{out}"
     );
     d.press(KeyCode::Down);
@@ -301,7 +303,7 @@ fn directory_keys_follow_six_visible_rows_and_focus_host() {
     d.press(KeyCode::Char('O'));
     let out = d.render();
     assert!(
-        out.contains("~/folder-6") && !out.contains("~/folder-7"),
+        out.contains("6  folder-6") && !out.contains("folder-7"),
         "{out}"
     );
     for _ in 0..7 {
@@ -311,7 +313,7 @@ fn directory_keys_follow_six_visible_rows_and_focus_host() {
     let out = d.render();
     d.press_ctrl(KeyCode::Char('o'));
     assert!(
-        out.contains("1  ~/folder-3") && out.contains("6  ~/folder-8"),
+        out.contains("1  folder-3") && out.contains("6  folder-8"),
         "{out}"
     );
     d.press_ctrl(KeyCode::Char('2'));
@@ -388,30 +390,40 @@ fn settings_navigation_changes_choices_without_advancing_and_tracks_pages() {
 }
 
 #[test]
-fn launcher_legends_reserve_space_and_use_yellow_only_when_active() {
+fn launcher_focus_moves_without_shifting_labels_or_directory_numbers() {
     use ratatui::style::Color;
     let mut d = with_hosts(2, 100, 24);
     d.app.agent_order = vec![(AgentKind::Claude, true), (AgentKind::Codex, true)];
     d.press(KeyCode::Char('O'));
     let out = d.render();
     assert!(
-        !out.contains("1 Host") && !out.contains("1  ~/project") && !out.contains("q local"),
+        !out.contains("1 Host") && out.contains("1  project") && !out.contains("q local"),
         "{out}"
     );
     let buf = d.terminal.backend().buffer();
     let pos = |buf: &ratatui::buffer::Buffer| {
-        ["~/project", "host-01", "Harness"].map(|s| find_cell(buf, s).unwrap())
+        ["project", "host-01", "Harness"].map(|s| find_cell(buf, s).unwrap())
     };
     let initial = pos(buf);
-    let hint = find_cell(buf, "Ctrl-o focus").unwrap();
-    assert_eq!(buf[hint].fg, Color::DarkGray);
-    assert!(hint.0 > initial[2].0);
+    let highlight = crate::config::get().colors.picker.highlight_bg;
+    assert_eq!(buf[initial[0]].bg, highlight);
+    assert_eq!(buf[find_cell(buf, "1  project").unwrap()].fg, Color::Yellow);
+    assert_eq!(
+        buf[find_cell(buf, "Ctrl-o settings").unwrap()].fg,
+        Color::Yellow
+    );
     d.press_ctrl(KeyCode::Char('o'));
     let out = d.render();
     assert!(!out.contains("q ✳ Claude"), "{out}");
     let buf = d.terminal.backend().buffer();
     assert_eq!(pos(buf), initial);
-    for s in ["1 Host", "2 Harness", "q local", "1  ~/project"] {
+    assert_ne!(buf[initial[0]].bg, highlight);
+    assert_eq!(buf[initial[1]].bg, highlight);
+    assert!(
+        out.contains("• 1  project") && out.contains("› 1 Host"),
+        "{out}"
+    );
+    for s in ["1 Host", "2 Harness", "q local", "1  project"] {
         assert_eq!(buf[find_cell(buf, s).unwrap()].fg, Color::Yellow, "{out}");
     }
     d.press(KeyCode::Down);
@@ -579,4 +591,53 @@ fn direct_cycles_preserve_search_and_focus_and_wrap_through_default() {
         matches!(d.press(KeyCode::Enter), Some(Action::NewSessionSplit{options,..})
         if options.model.as_deref()==Some("claude-fable-5-2") && options.effort.as_deref()==Some("high"))
     );
+}
+
+#[test]
+fn narrow_launcher_disambiguates_duplicate_names_and_launches_full_path() {
+    let mut d = with_hosts(1, 64, 18);
+    let base = "~/a-long-common-directory/workspaces";
+    let tail = "packages/shared/components/frontend/modules/界面";
+    let west = format!("{base}/west/{tail}");
+    d.app.recent_cwds = vec![format!("{base}/east/{tail}"), west.clone(), "/".into()];
+    d.press(KeyCode::Char('O'));
+    let out = d.render();
+    let buf = d.terminal.backend().buffer();
+    let (x, y) = find_cell(buf, "east/").unwrap();
+    assert_eq!(find_cell(buf, "west/"), Some((x, y + 1)), "{out}");
+    for row in [y, y + 1] {
+        // Each wide character occupies two terminal cells.
+        assert_eq!(buf[(7, row)].symbol(), "界");
+        assert_eq!(buf[(9, row)].symbol(), "面");
+        assert_eq!(buf[(63, row)].symbol(), "│");
+    }
+    assert!(
+        out.contains("3  /") && out.contains("Enter launch"),
+        "{out}"
+    );
+    d.press_ctrl(KeyCode::Char('2'));
+    assert!(
+        matches!(d.press(KeyCode::Enter), Some(Action::NewSessionSplit { cwd, .. }) if cwd == west)
+    );
+}
+
+#[test]
+fn short_launcher_numbers_only_visible_results() {
+    for (height, rows) in [(18, 6), (16, 6), (14, 4)] {
+        let mut d = with_hosts(1, 64, height);
+        d.app.recent_cwds = (1..=8).map(|i| format!("~/dir-{i}")).collect();
+        d.press(KeyCode::Char('O'));
+        let out = d.render();
+        assert!(
+            out.contains(&format!("{rows}  dir-{rows}"))
+                && !out.contains(&format!("dir-{}", rows + 1)),
+            "{out}"
+        );
+        if rows < 6 {
+            d.press_ctrl(KeyCode::Char('6'));
+            assert_eq!(d.app.launcher.focus, None);
+        }
+        d.press_ctrl(KeyCode::Char(char::from_digit(rows, 10).unwrap()));
+        assert_eq!(workdir_highlighted(&d.app), format!("~/dir-{rows}"));
+    }
 }

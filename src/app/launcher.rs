@@ -16,15 +16,208 @@ use ratatui::{
 };
 
 use std::sync::Arc;
+use unicode_width::UnicodeWidthStr;
 
 const KEYS: &str = "qwerasdf";
 const COMPLETE: &str = "directory-suggestions";
 
-pub(super) fn shortcut(key: char, visible: bool) -> Span<'static> {
+fn shortcut(key: char, visible: bool) -> Span<'static> {
     Span::styled(
         if visible { key.to_string() } else { " ".into() },
         Style::default().fg(Color::Yellow).bold(),
     )
+}
+
+fn divider(frame: &mut Frame, area: Rect, title: Line<'_>) {
+    if area.is_empty() {
+        return;
+    }
+    let rule = format!("├{}┤", "─".repeat(area.width as usize));
+    frame.render_widget(
+        Line::from(rule),
+        Rect::new(area.x - 1, area.y, area.width + 2, 1),
+    );
+    frame.render_widget(title, area);
+}
+
+fn footer(width: u16, hints: &[(&str, &str)]) -> Line<'static> {
+    let mut line = Line::default();
+    let compact = hints
+        .iter()
+        .map(|(k, v)| k.width() + v.width() + 3)
+        .sum::<usize>()
+        > width as usize + 1;
+    for &(key, action) in hints {
+        let gap = if compact || line.width() == 0 {
+            " "
+        } else {
+            "  "
+        };
+        if line.width() + gap.len() + key.width() + 1 + action.width() > width as usize {
+            continue;
+        }
+        line.push_span(gap);
+        line.push_span(Span::styled(
+            key.to_owned(),
+            Style::default().fg(Color::Yellow).bold(),
+        ));
+        line.push_span(format!(" {action}"));
+    }
+    line
+}
+
+fn split_directory(path: &str) -> (&str, &str) {
+    // A trailing slash identifies a completion. Keep it with the name.
+    let split = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+    path.split_at(split)
+}
+
+fn path_tail(path: &str, width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if path.width() <= width {
+        return path.into();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut remaining = width - 1;
+    let mut start = path.len();
+    for (i, g) in path.grapheme_indices(true).rev() {
+        let Some(next) = remaining.checked_sub(g.width()) else {
+            break;
+        };
+        remaining = next;
+        start = i;
+    }
+    format!("…{}", &path[start..])
+}
+
+// When the visible tail would be ambiguous, show the first components
+// after the shared prefix instead, e.g. …east/packages/… and …west/packages/….
+fn parent_label(paths: &[(&str, &str)], parent: &str, name: &str, width: usize) -> String {
+    let tail = path_tail(parent, width);
+    let Some(suffix) = tail.strip_prefix('…') else {
+        return tail;
+    };
+    let peers = paths
+        .iter()
+        .filter(|&&(p, n)| n == name && p != parent && p.ends_with(suffix));
+    if peers.clone().next().is_none() {
+        return tail;
+    }
+    let mut rest = parent;
+    while let Some((_, next)) = rest.split_once('/') {
+        let prefix = &parent[..parent.len() - next.len()];
+        if !peers.clone().all(|(p, _)| p.starts_with(prefix)) {
+            break;
+        }
+        rest = next;
+    }
+    format!("…{}", truncate_str(rest, width.saturating_sub(1)))
+}
+
+fn draw_directories(
+    frame: &mut Frame,
+    area: Rect,
+    picker: &super::picker::Picker,
+    loading: bool,
+    accent: Style,
+) -> usize {
+    let filtered = picker.filtered();
+    let count = filtered.len();
+    let sel = picker.cursor.min(count.saturating_sub(1));
+    let focused = !picker.inactive_input;
+    let dim = Style::default().dim();
+    let colors = &crate::config::get().colors;
+    let spacer = area.height > 7 || picker.error.is_some();
+    let [header, message, list] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(u16::from(spacer)),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    let counter = if loading {
+        "Loading…".to_owned()
+    } else {
+        format!("{}/{}", (sel + 1).min(count), count)
+    };
+    let [label, input, status] = Layout::horizontal([
+        Constraint::Length(if area.width >= 36 { 12 } else { 0 }),
+        Constraint::Min(1),
+        Constraint::Length(counter.width() as u16 + 1),
+    ])
+    .areas(header);
+    frame.render_widget(
+        Line::styled(" Directory", if focused { accent } else { dim }),
+        label,
+    );
+    picker.draw_input(frame, input, None);
+    frame.render_widget(
+        Line::styled(
+            counter,
+            if loading {
+                Style::default().fg(colors.ui.attention_fg)
+            } else {
+                dim
+            },
+        ),
+        status,
+    );
+    if let Some(err) = &picker.error {
+        frame.render_widget(
+            Line::styled(format!(" ⚠ {err}"), Style::default().fg(colors.ui.error_fg)),
+            message,
+        );
+    }
+    let rows = (list.height as usize).min(6);
+    if count == 0 && !loading {
+        let msg = if picker.items.is_empty() {
+            " Type a path and press Enter."
+        } else {
+            " No items match filter."
+        };
+        frame.render_widget(Line::styled(msg, dim), list);
+    }
+    let start = (sel + 1).saturating_sub(rows);
+    let paths: Vec<_> = filtered
+        .iter()
+        .skip(start)
+        .take(rows)
+        .map(|&idx| split_directory(&picker.items[idx].primary))
+        .collect();
+    let available = (list.width as usize).saturating_sub(9);
+    let column = paths
+        .iter()
+        .map(|(_, n)| n.width())
+        .max()
+        .unwrap_or(0)
+        .max(available / 4)
+        .min(available / 2);
+    for (i, &(parent, name)) in paths.iter().enumerate() {
+        let selected = i + start == sel;
+        let marker = match (selected, focused) {
+            (true, true) => " › ",
+            (true, false) => " • ",
+            _ => "   ",
+        };
+        let title = path_tail(name, if parent.is_empty() { available } else { column });
+        let padding = column.saturating_sub(title.width()) + 2;
+        let parent_width = available - column;
+        let suffix = parent_label(&paths, parent, name, parent_width);
+        let mut line = Line::from(vec![
+            Span::styled(marker, accent),
+            shortcut((b'1' + i as u8) as char, true),
+            Span::raw("  "),
+            Span::styled(title, Style::default().bold()),
+            Span::raw(" ".repeat(padding)),
+            Span::styled(suffix, dim),
+        ]);
+        if selected && focused {
+            line = line.style(Style::default().bg(colors.picker.highlight_bg));
+        }
+        frame.render_widget(line, Rect::new(list.x, list.y + i as u16, list.width, 1));
+    }
+    rows
 }
 
 #[derive(Default)]
@@ -392,7 +585,6 @@ impl App {
     }
 
     fn per_page(&self, row: usize, choices: &[String]) -> usize {
-        use unicode_width::UnicodeWidthStr;
         if self.launcher.width == 0 {
             return KEYS.len();
         }
@@ -406,8 +598,15 @@ impl App {
         (2..=KEYS.len().min(choices.len()))
             .rev()
             .find(|&count| {
-                let reserve = if count < choices.len() { 22 } else { 13 };
-                let width = self.launcher.width.saturating_sub(reserve) as usize;
+                // The label uses 12 cells. The first option skips the
+                // two-cell gap. Paged rows also reserve a badge.
+                let pages = choices.len().div_ceil(count);
+                let reserve = if pages > 1 {
+                    10 + format!(" [{pages}/{pages}] ").len()
+                } else {
+                    11
+                };
+                let width = (self.launcher.width as usize).saturating_sub(reserve);
                 choices
                     .chunks(count)
                     .all(|page| page.iter().map(|s| s.width() + overhead).sum::<usize>() <= width)
@@ -569,23 +768,14 @@ impl App {
     }
 
     pub(super) fn draw_launcher(&mut self, frame: &mut Frame, area: Rect) {
-        let width = (area.width - area.width / 6).min(96);
-        let height = area
-            .height
-            .saturating_sub(u16::from(area.height > 19))
-            .min(21);
+        let width = area.width.min(96);
+        let height = area.height.min(18);
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
             width,
             height,
         );
-        let [search, settings] = Layout::vertical([
-            Constraint::Length(height.saturating_sub(7).min(10)),
-            Constraint::Min(0),
-        ])
-        .areas(popup);
-        self.launcher.directory_rows = Some(search.height.saturating_sub(4) as usize);
         let choices = self.choices();
         let Some(active) = &self.picker else { return };
         let PickerKind::Workdir {
@@ -600,30 +790,69 @@ impl App {
         let loading = self.operations.contains(COMPLETE)
             || self.operations.contains(&self.recent_dirs_operation(host));
         let settings_active = self.launcher.focus.is_some();
-        active.picker.draw_popup(
-            frame,
-            search,
-            Some(super::picker::DirectoryHints {
-                loading,
-                settings_active,
-            }),
-        );
-        clear_overlay(frame, settings);
-        let accent = Style::default()
-            .fg(crate::config::get().colors.ui.title_fg)
-            .bold();
-        let dim = Style::default().dim();
         let colors = &crate::config::get().colors;
-        let border = Block::default().borders(Borders::ALL);
-        let border = if settings_active {
-            border.border_style(accent)
+        let accent = Style::default().fg(colors.ui.title_fg).bold();
+        let dim = Style::default().dim();
+        let naming = worktree.as_ref().is_some_and(|w| w.naming);
+        let border = Block::default().borders(Borders::ALL).title(Line::styled(
+            format!(" {} ", active.picker.title),
+            Style::default().bold(),
+        ));
+        clear_overlay(frame, popup);
+        let inner = border.inner(popup);
+        frame.render_widget(border, popup);
+        // Drop the footer rule and input spacer before reducing the six shortcuts.
+        let [search, section, body, rule, help] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(5),
+            Constraint::Length(u16::from(height >= 18)),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        let rows = draw_directories(frame, search, &active.picker, loading, accent);
+        self.launcher.directory_rows = Some(rows);
+        divider(
+            frame,
+            section,
+            Line::styled(
+                "─ Settings ",
+                if settings_active || naming {
+                    accent
+                } else {
+                    Style::default().bold()
+                },
+            ),
+        );
+        divider(frame, rule, Line::default());
+        let pick = if rows <= 1 {
+            "Ctrl-1".to_owned()
         } else {
-            border.title(
-                Line::styled(" Ctrl-o focus ", Style::default().fg(Color::DarkGray))
-                    .right_aligned(),
-            )
+            format!("Ctrl-1…{rows}")
         };
-        let border = if settings_active
+        let mut hints = if naming {
+            vec![("Enter", "done"), ("Esc", "cancel"), ("Blank", "auto-name")]
+        } else if settings_active {
+            vec![
+                ("1–4", "row"),
+                ("[]", "page"),
+                ("Ctrl-o", "search"),
+                ("Enter", "launch"),
+                ("Esc", "back"),
+            ]
+        } else {
+            vec![
+                (pick.as_str(), "pick"),
+                ("Tab", if help.width < 70 { "fill" } else { "complete" }),
+                ("Ctrl-o", "settings"),
+                ("Enter", "launch"),
+                ("Esc", "close"),
+            ]
+        };
+        if rows == 0 && !active.picker.inactive_input {
+            hints.remove(0);
+        }
+        if settings_active
             && self
                 .launcher
                 .inventory
@@ -631,34 +860,18 @@ impl App {
                 .and_then(|inv| inv.get(*agent))
                 .is_some_and(|cat| !cat.models.is_empty())
         {
-            border.title_bottom(Line::from(" m model visibility ").right_aligned())
-        } else {
-            border
-        };
-        let border = if !settings_active && !active.picker.inactive_input {
-            let mut hints = Vec::new();
+            hints.push(("m", "visibility"));
+        }
+        if !active.picker.inactive_input {
             if !choices[2].is_empty() {
-                hints.push("Ctrl-y model");
+                hints.push(("Ctrl-y", "model"));
             }
             if !choices[3].is_empty() {
-                hints.push("Ctrl-r effort");
+                hints.push(("Ctrl-r", "effort"));
             }
-            if hints.is_empty() {
-                border
-            } else {
-                border.title_bottom(
-                    Line::styled(
-                        format!(" {} ", hints.join("   ")),
-                        Style::default().fg(Color::DarkGray),
-                    )
-                    .right_aligned(),
-                )
-            }
-        } else {
-            border
-        };
-        let body = border.inner(settings);
-        frame.render_widget(border, settings);
+            hints.extend([("Ctrl-l", "parent"), ("Ctrl-d", "forget")]);
+        }
+        frame.render_widget(footer(help.width, &hints), help);
         if body.width != self.launcher.width {
             self.launcher.page = None;
         }
@@ -666,16 +879,13 @@ impl App {
         let agents = self.enabled_harnesses();
         let selected = self.selected_settings(&choices, &agents);
         let mut lines = Vec::new();
-        let gap = body.height.saturating_sub(5) as usize;
+
         for (r, label) in ["Host", "Harness", "Model", "Effort"].iter().enumerate() {
             let focused = self.launcher.focus == Some(r);
             let mut line = Line::from(vec![
-                Span::styled(if focused { "›" } else { " " }, accent),
+                Span::styled(if focused { "› " } else { "  " }, accent),
                 shortcut((b'1' + r as u8) as char, settings_active),
-                Span::styled(
-                    format!(" {label:<8} "),
-                    if focused { accent.reversed() } else { accent },
-                ),
+                Span::styled(format!(" {label:<8}"), if focused { accent } else { dim }),
             ]);
             let options = &choices[r];
 
@@ -692,30 +902,40 @@ impl App {
             };
             if options.is_empty() {
                 line.push_span("  ");
-                line.push_span(Span::raw(if r == 1 {
-                    "No enabled harnesses on host".into()
-                } else if r == 3
-                    && self.launcher.options.model.is_none()
-                    && self
-                        .launcher
-                        .catalog
-                        .models
-                        .iter()
-                        .any(|m| !m.efforts.is_empty())
-                {
-                    "Default · choose a model first".into()
-                } else if self.launcher.reason.is_empty() {
-                    "Default".into()
-                } else {
-                    format!("Default · {}", self.launcher.reason)
-                }));
+                line.push_span(Span::styled(
+                    if r == 1 {
+                        "No enabled harnesses on host".into()
+                    } else if r == 3
+                        && self.launcher.options.model.is_none()
+                        && self
+                            .launcher
+                            .catalog
+                            .models
+                            .iter()
+                            .any(|m| !m.efforts.is_empty())
+                    {
+                        "Default · choose a model first".into()
+                    } else if self.launcher.reason.is_empty() {
+                        "Default".into()
+                    } else {
+                        format!("Default · {}", self.launcher.reason)
+                    },
+                    dim,
+                ));
             } else {
+                let badge = if pages > 1 {
+                    format!(" [{}/{}] ", page + 1, pages)
+                } else {
+                    String::new()
+                };
                 for (j, value) in options.iter().enumerate().skip(page * size).take(size) {
-                    line.push_span("  ");
+                    if j % size != 0 {
+                        line.push_span("  ");
+                    }
                     line.push_span(shortcut(KEYS.as_bytes()[j % size] as char, focused));
                     line.push_span(" ");
                     let style = if Some(j) == selected_idx {
-                        Style::default().bold().reversed()
+                        accent
                     } else {
                         Style::default()
                     };
@@ -724,12 +944,11 @@ impl App {
                         line.push_span(super::agent_logos::launcher_icon(agents[j], graphics));
                         line.push_span(" ");
                     }
-                    let available = (body.width as usize)
-                        .saturating_sub(line.width() + if pages > 1 { 10 } else { 0 });
+                    let available =
+                        (body.width as usize).saturating_sub(line.width() + badge.len());
                     line.push_span(Span::styled(truncate_str(value, available), style));
                 }
                 if pages > 1 {
-                    let badge = format!("[{}/{}] ", page + 1, pages);
                     let pad = (body.width as usize).saturating_sub(line.width() + badge.len());
                     line.push_span(Span::styled(format!("{:pad$}{badge}", ""), accent));
                 }
@@ -738,39 +957,41 @@ impl App {
                 line = line.style(Style::default().bg(colors.picker.highlight_bg));
             }
             lines.push(line);
-            if r < gap {
-                lines.push(Line::default());
-            }
         }
         let name = match worktree {
-            Some(w) if w.naming => format!("{}▏ Enter done  Esc cancel", w.name.text()),
+            Some(w) if w.naming => format!("{}▏", w.name.text()),
             Some(w) if w.name.text().is_empty() => "auto-named".into(),
             Some(w) => w.name.text().into(),
             None if agent.capabilities().worktrees => "Off".into(),
             None => "Unavailable".into(),
         };
-        lines.push(Line::from(vec![
-            Span::styled("   Worktree   ", accent),
-            Span::raw(name),
+        let mut tree = Line::from(vec![
             Span::styled(
-                if agent.capabilities().worktrees {
-                    "  Ctrl-g"
+                if naming {
+                    "›   Worktree  "
                 } else {
-                    ""
+                    "    Worktree  "
                 },
-                dim,
+                if naming { accent } else { dim },
             ),
-        ]));
+            Span::styled(name, if worktree.is_some() { accent } else { dim }),
+        ]);
+        if naming {
+            tree = tree.style(Style::default().bg(colors.picker.highlight_bg));
+        } else if agent.capabilities().worktrees && !settings_active {
+            tree.push_span(Span::styled("  Ctrl-g", dim));
+        }
+        lines.push(tree);
         if let Some(r) = self.launcher.focus
             && let Some(i) = selected[r]
             && let Some(value) = choices[r].get(i)
             && let Some(page) = self.launcher.page
             && i / self.per_page(r, &choices[r]) != page
-            && settings.height > 1
+            && section.width > 14
         {
             frame.render_widget(
                 Line::styled(format!(" Selected: {value} "), accent),
-                Rect::new(settings.x + 1, settings.bottom() - 1, body.width, 1),
+                Rect::new(section.x + 13, section.y, section.width - 13, 1),
             );
         }
         frame.render_widget(Paragraph::new(lines), body);

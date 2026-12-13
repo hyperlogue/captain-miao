@@ -98,7 +98,7 @@ impl App {
             && let Some(active) = &self.picker
         {
             if matches!(active.kind, PickerKind::Workdir { .. }) {
-                self.draw_launcher(frame, body);
+                self.draw_launcher(frame, frame.area());
             } else {
                 active.picker.draw(frame, body);
             }
@@ -1742,59 +1742,10 @@ impl App {
                 let mut spans = hint_pair("type", "filter");
                 spans.extend(hint_pair("↑/↓", "navigate"));
                 spans.extend(hint_pair("Enter", "select"));
-                // Esc means one thing on a free-input picker and two on a
-                // filtering one (`Picker::handle_key`), so the label reads the
-                // same flag the handler branches on rather than naming both.
-                let free_input = self.picker.as_ref().is_some_and(|a| a.picker.free_input);
-                spans.extend(hint_pair(
-                    "Esc",
-                    if free_input { "cancel" } else { "clear/cancel" },
-                ));
+                spans.extend(hint_pair("Esc", "clear/cancel"));
                 match self.picker.as_ref().map(|a| &a.kind) {
-                    // Naming a worktree owns the keyboard, so the ribbon shows
-                    // only what works there rather than a list of keys the
-                    // intercept is swallowing.
-                    Some(PickerKind::Workdir {
-                        worktree: Some(arm),
-                        ..
-                    }) if arm.naming => {
-                        spans = hint_pair("type", "worktree name (blank = auto)");
-                        spans.extend(hint_pair("Enter", "done"));
-                        spans.extend(hint_pair("Esc", "no worktree"));
-                    }
-                    Some(PickerKind::Workdir { agent, .. }) => {
-                        // Put launch choices before editing hints so the
-                        // selector remains discoverable in narrow terminals.
-                        spans = hint_pair(
-                            "Ctrl-o",
-                            if self.launcher.focus.is_some() {
-                                "search"
-                            } else {
-                                "settings"
-                            },
-                        );
-                        spans.extend(hint_pair("Enter", "launch"));
-                        if self.launcher.focus.is_some() {
-                            spans.extend(hint_pair("hjkl", "navigate"));
-                            spans.extend(hint_pair("1–4", "row"));
-                            spans.extend(hint_pair("qwerasdf", "choose"));
-                            spans.extend(hint_pair("[]", "page"));
-                        } else {
-                            spans.extend(hint_pair("Esc", "cancel"));
-                            spans.extend(hint_pair("Ctrl-l", "parent"));
-                            spans.extend(hint_pair("Tab", "complete"));
-                            spans.extend(hint_pair("↑/↓", "navigate"));
-                            spans.extend(hint_pair("Ctrl-d", "drop dir"));
-                            spans.extend(hint_pair("Ctrl-t", "harness"));
-                            spans.extend(hint_pair("Ctrl-h", "host"));
-                            // Hidden for an agent that has no worktrees, the same
-                            // rule as `t` on zellij and the layout toggle on tmux:
-                            // don't offer a key that can only report it does nothing.
-                            if agent.capabilities().worktrees {
-                                spans.extend(hint_pair("Ctrl-g", "worktree"));
-                            }
-                        }
-                    }
+                    // The launcher owns its contextual shortcut footer.
+                    Some(PickerKind::Workdir { .. }) => spans.clear(),
                     Some(PickerKind::Resume { .. }) => {
                         spans = hint_pair("Ctrl-o", "agent & host");
                         spans.extend(hint_pair("Enter", "resume"));
