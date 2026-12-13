@@ -166,10 +166,92 @@ async fn stale_completions_cannot_replace_a_newer_search() {
     d.app.poll_operations();
     assert!(!d.render().contains("Loading…"));
     assert_eq!(workdir_highlighted(&d.app), "~/apple");
-    assert_eq!(
-        workdir_visible_paths(&d.app),
-        ["~/apple", "~/ap", "~/apricot"]
-    );
+    assert_eq!(workdir_visible_paths(&d.app), ["~/apple", "~/apricot"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tab_narrows_remote_matches_locally_until_the_next_component() {
+    use cm_core::protocol::{ClientFrame, ServerFrame};
+    let mut d = TestDashboard::new(100, 24);
+    let host = HostId("build".into());
+    let (remote, mut peer) = crate::backend::test_support::connected(host.clone());
+    d.app.backends.push(Backend::Remote(remote));
+    d.app.extra_prefs.host_order = Some(vec![host.0.clone()]);
+    d.app.recent_dirs_cache.insert(host, vec!["/a/b".into()]);
+    d.press(KeyCode::Char('O'));
+    for c in "/a/b".chars() {
+        d.press(KeyCode::Char(c));
+    }
+    assert!(workdir_visible_paths(&d.app).is_empty());
+    let (ClientFrame::CompletePath { req_id, prefix }, reply) = peer.recv().await else {
+        panic!("expected prefix lookup")
+    };
+    assert_eq!(prefix, "/a/b");
+    reply
+        .send(ServerFrame::PathCompletions {
+            req_id,
+            matches: vec!["/a/bar/".into(), "/a/beta/".into()],
+        })
+        .unwrap();
+    tokio::task::yield_now().await;
+    d.app.poll_operations();
+    assert_eq!(workdir_visible_paths(&d.app), ["/a/bar", "/a/beta"]);
+    d.press(KeyCode::Char('e'));
+    assert_eq!(workdir_visible_paths(&d.app), ["/a/beta"]);
+    d.press(KeyCode::Char('z'));
+    assert!(workdir_visible_paths(&d.app).is_empty());
+    d.press(KeyCode::Backspace);
+    assert_eq!(workdir_visible_paths(&d.app), ["/a/beta"]);
+    assert!(d.app.operations.is_empty());
+    assert!(peer.is_empty());
+    d.press(KeyCode::Tab);
+    assert_eq!(picker_input_text(&d.app), "/a/beta/");
+    let (ClientFrame::CompletePath { prefix, .. }, _) = peer.recv().await else {
+        panic!("expected child lookup")
+    };
+    assert_eq!(prefix, "/a/beta/");
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_remote_listing_requires_confirmation_and_excludes_hidden_names() {
+    use cm_core::protocol::{ClientFrame, ServerFrame};
+    for exists in [true, false] {
+        let mut d = TestDashboard::new(100, 24);
+        let host = HostId("build".into());
+        let (remote, mut peer) = crate::backend::test_support::connected(host.clone());
+        d.app.backends.push(Backend::Remote(remote));
+        d.app.extra_prefs.host_order = Some(vec![host.0.clone()]);
+        d.app.recent_dirs_cache.insert(host, vec!["~/repo".into()]);
+        d.press(KeyCode::Char('O'));
+        d.press(KeyCode::Tab);
+        let (ClientFrame::CompletePath { req_id, prefix }, reply) = peer.recv().await else {
+            panic!("expected directory listing")
+        };
+        assert_eq!(prefix, "~/repo/");
+        reply
+            .send(ServerFrame::PathCompletions {
+                req_id,
+                matches: vec![],
+            })
+            .unwrap();
+        let (ClientFrame::CheckDir { req_id, path }, reply) = peer.recv().await else {
+            panic!("expected directory check")
+        };
+        assert_eq!(path, prefix);
+        reply
+            .send(ServerFrame::DirChecked { req_id, exists })
+            .unwrap();
+        tokio::task::yield_now().await;
+        d.app.poll_operations();
+        assert!(d.app.operations.is_empty());
+        assert_eq!(workdir_visible_paths(&d.app).len(), usize::from(exists));
+
+        d.press(KeyCode::Char('.'));
+        let (ClientFrame::CompletePath { prefix, .. }, _) = peer.recv().await else {
+            panic!("expected hidden directory lookup")
+        };
+        assert_eq!(prefix, "~/repo/.");
+    }
 }
 
 #[test]
@@ -306,6 +388,20 @@ fn directory_keys_follow_six_visible_rows_and_focus_host() {
         out.contains("6  folder-6") && !out.contains("folder-7"),
         "{out}"
     );
+    let mut lines = out.lines().skip_while(|line| !line.contains("6  folder-6"));
+    lines.next();
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .split('│')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "{out}"
+    );
+    assert!(lines.next().unwrap().contains("Settings"), "{out}");
     for _ in 0..7 {
         d.press(KeyCode::Down);
     }

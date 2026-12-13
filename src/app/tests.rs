@@ -7139,8 +7139,7 @@ fn workdir_picker_filter_match_beats_raw_typed_text() {
     // Typing a filter fragment ("sys") must launch the highlighted recent
     // (~/.system-config), not the raw text — even when a directory named `sys`
     // exists in the process cwd. A bare name is `~/sys`, so Linux `/sys` and
-    // a leftover `./sys` do not rank as candidates; the typed row still
-    // appears, last, so Enter takes the recent.
+    // a leftover `./sys` do not rank as candidates.
     let mut d = TestDashboard::new(120, 15);
     d.app.dir_exists = |p| p == "/home/test/.system-config" || p == "sys" || p == "/sys";
     d.app.recent_cwds = vec!["~/.system-config".to_string()];
@@ -7148,10 +7147,7 @@ fn workdir_picker_filter_match_beats_raw_typed_text() {
     for c in "sys".chars() {
         d.press(KeyCode::Char(c));
     }
-    assert_eq!(
-        workdir_visible_paths(&d.app),
-        vec!["~/.system-config", "~/sys"]
-    );
+    assert_eq!(workdir_visible_paths(&d.app), vec!["~/.system-config"]);
 
     let action = d.press(KeyCode::Enter);
     match action {
@@ -7159,26 +7155,6 @@ fn workdir_picker_filter_match_beats_raw_typed_text() {
         _ => panic!("expected NewSessionSplit, got {:?}", action),
     }
     assert_eq!(d.app.input_mode, InputMode::Normal);
-
-    // The typed row is still on the list; Down + Enter tries it and errors.
-    d.press(KeyCode::Char('O'));
-    for c in "sys".chars() {
-        d.press(KeyCode::Char(c));
-    }
-    d.press(KeyCode::Down);
-    assert!(d.press(KeyCode::Enter).is_none());
-    assert_eq!(d.app.input_mode, InputMode::Picker);
-    assert!(
-        d.app
-            .picker
-            .as_ref()
-            .unwrap()
-            .picker
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("~/sys")
-    );
 }
 
 #[test]
@@ -7236,6 +7212,7 @@ fn workdir_picker_rejects_nonexistent_directory() {
     for c in "/does/not/exist".chars() {
         d.press(KeyCode::Char(c));
     }
+    assert!(workdir_visible_paths(&d.app).is_empty());
     let action = d.press(KeyCode::Enter);
     // No launch; the picker stays open and shows an inline error.
     assert!(action.is_none());

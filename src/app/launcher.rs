@@ -171,7 +171,7 @@ fn draw_directories(
     }
     let rows = (list.height as usize).min(6);
     if count == 0 && !loading {
-        let msg = if picker.items.is_empty() {
+        let msg = if picker.input.is_empty() {
             " Type a path and press Enter."
         } else {
             " No items match filter."
@@ -236,11 +236,86 @@ pub(super) struct Launcher {
     page: Option<usize>,
     width: u16,
     directory_rows: Option<usize>,
-    pub matches: Vec<String>,
+    completions: Option<Completions>,
     pub searches: std::collections::HashMap<HostId, String>,
 }
 
+struct Completions {
+    host: HostId,
+    prefix: String,
+    paths: Vec<String>,
+    empty_directory: bool,
+}
+
+impl Completions {
+    async fn lookup(
+        host: HostId,
+        prefix: String,
+        remote: Option<&crate::backend::RemoteBackend>,
+    ) -> anyhow::Result<Self> {
+        // A trailing slash lists children. Only an empty listing needs
+        // a separate check to distinguish an empty directory from a missing one.
+        let (paths, empty_directory) = if let Some(remote) = remote {
+            let paths = remote.complete_workdir(prefix.clone()).await?;
+            let empty = prefix.ends_with('/')
+                && paths.is_empty()
+                && remote.check_workdir(prefix.clone()).await?;
+            (paths, empty)
+        } else {
+            let lookup = prefix.clone();
+            tokio::task::spawn_blocking(move || {
+                let backend = cm_core::backend::LocalBackend::new();
+                let paths = backend.complete_path(&lookup);
+                let empty =
+                    lookup.ends_with('/') && paths.is_empty() && backend.dir_exists(&lookup);
+                (paths, empty)
+            })
+            .await?
+        };
+        Ok(Self {
+            host,
+            prefix,
+            paths,
+            empty_directory,
+        })
+    }
+
+    fn covers(&self, host: &HostId, prefix: &str) -> bool {
+        if self.host != *host || self.prefix == "~" {
+            return false;
+        }
+        let Some(extra) = prefix.strip_prefix(&self.prefix) else {
+            return false;
+        };
+        // A new component needs a child listing. A leading dot reveals
+        // hidden entries omitted from the parent's ordinary listing.
+        !extra.contains('/')
+            && !(self.prefix.ends_with('/') && extra.starts_with('.'))
+            && self.paths.iter().all(|path| path.starts_with(&self.prefix))
+    }
+}
+
 impl Launcher {
+    pub(super) fn suggestions(&self, prefix: &str) -> impl Iterator<Item = &str> {
+        self.completions.iter().flat_map(move |result| {
+            result
+                .paths
+                .iter()
+                .map(String::as_str)
+                .filter(move |path| result.prefix == prefix || path.starts_with(prefix))
+        })
+    }
+
+    pub(super) fn confirmed_directory(&self, prefix: &str) -> bool {
+        if prefix.ends_with('/') {
+            return self.completions.as_ref().is_some_and(|result| {
+                result.prefix == prefix && (result.empty_directory || !result.paths.is_empty())
+            });
+        }
+        self.suggestions(prefix)
+            .any(|path| path.trim_end_matches('/') == prefix)
+    }
+
     pub(super) fn available(&self, agent: AgentKind) -> bool {
         self.inventory
             .as_ref()
@@ -405,12 +480,10 @@ impl App {
 
     pub(super) fn clear_completions(&mut self) {
         self.operations.cancel_read(COMPLETE);
-        self.launcher.matches.clear();
+        self.launcher.completions = None;
     }
     pub(super) fn search_changed(&mut self) {
         self.workdir_generation = self.workdir_generation.wrapping_add(1);
-        self.clear_completions();
-        self.sync_workdir_picker_list();
         let Some(active) = &self.picker else { return };
         let PickerKind::Workdir { host, .. } = &active.kind else {
             return;
@@ -418,10 +491,21 @@ impl App {
         let host = host.clone();
         let query = active.picker.input.text().to_string();
         self.launcher.searches.insert(host.clone(), query.clone());
-        if query.is_empty() {
+        let prefix = canonicalize_typed_workdir(&query);
+        if self
+            .launcher
+            .completions
+            .as_ref()
+            .is_some_and(|result| result.covers(&host, &prefix))
+        {
+            self.sync_workdir_picker_list();
             return;
         }
-        let prefix = canonicalize_typed_workdir(&query);
+        self.clear_completions();
+        self.sync_workdir_picker_list();
+        if prefix.is_empty() {
+            return;
+        }
         let remote = match self.backend_for(&host) {
             Some(b @ Backend::Remote(r))
                 if b.conn_state().is_connected()
@@ -430,27 +514,26 @@ impl App {
                 Some(r.clone())
             }
             Some(Backend::Local(_)) if self.persistence.is_none() => {
-                self.launcher.matches = self.host_complete_path(&host, &prefix);
+                let paths = self.host_complete_path(&host, &prefix);
+                self.launcher.completions = Some(Completions {
+                    host,
+                    prefix,
+                    paths,
+                    empty_directory: false,
+                });
                 self.sync_workdir_picker_list();
                 return;
             }
             Some(Backend::Local(_)) => None,
             _ => return,
         };
+        let target_host = host.clone();
         self.start_background(
             COMPLETE.into(),
             async move {
                 // Debounce edits before starting an SSH request or a blocking directory read.
                 tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-                let result = if let Some(r) = &remote {
-                    r.complete_workdir(prefix).await
-                } else {
-                    tokio::task::spawn_blocking(move || {
-                        cm_core::backend::LocalBackend::new().complete_path(&prefix)
-                    })
-                    .await
-                    .map_err(anyhow::Error::from)
-                };
+                let result = Completions::lookup(target_host, prefix, remote.as_deref()).await;
                 Ok((remote, result))
             },
             move |app, (owner, result)| {
@@ -470,8 +553,8 @@ impl App {
                     }
                 }
                 match result {
-                    Ok(matches) => {
-                        app.launcher.matches = matches;
+                    Ok(result) => {
+                        app.launcher.completions = Some(result);
                         app.sync_workdir_picker_list();
                     }
                     Err(e) => {
@@ -769,7 +852,7 @@ impl App {
 
     pub(super) fn draw_launcher(&mut self, frame: &mut Frame, area: Rect) {
         let width = area.width.min(96);
-        let height = area.height.min(18);
+        let height = area.height.min(19);
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
@@ -801,12 +884,13 @@ impl App {
         clear_overlay(frame, popup);
         let inner = border.inner(popup);
         frame.render_widget(border, popup);
-        // Drop the footer rule and input spacer before reducing the six shortcuts.
-        let [search, section, body, rule, help] = Layout::vertical([
+        // Drop the footer rule and spacers before reducing the six shortcuts.
+        let [search, _, section, body, rule, help] = Layout::vertical([
             Constraint::Min(0),
+            Constraint::Length(u16::from(height >= 17)),
             Constraint::Length(1),
             Constraint::Length(5),
-            Constraint::Length(u16::from(height >= 18)),
+            Constraint::Length(u16::from(height >= 19)),
             Constraint::Length(1),
         ])
         .areas(inner);

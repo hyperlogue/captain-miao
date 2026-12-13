@@ -1299,7 +1299,7 @@ pub(super) fn cwd_basename(cwd: &str) -> &str {
 }
 
 /// A typed workdir query that already looks like a path rather than a filter
-/// fragment. Remote ranking uses this instead of a per-keystroke stat.
+/// fragment.
 fn typed_looks_like_path(typed: &str) -> bool {
     typed.starts_with('~') || typed.starts_with('.') || typed.contains('/')
 }
@@ -5752,8 +5752,8 @@ impl App {
     // =============================================================================
 
     /// Open the workdir picker: recent cwds as suggestions, free-form path
-    /// entry and live filesystem suggestions. The typed path
-    /// is itself a ranked row (see [`App::sync_workdir_picker_list`]). Where the
+    /// entry and live filesystem suggestions. A confirmed directory
+    /// gets its own ranked row (see [`App::sync_workdir_picker_list`]). Where the
     /// new session lands is decided at spawn time by the current
     /// [`SessionsLayout`] (`resolve_spawn_target`), not by the selected window.
     pub(super) fn open_workdir_picker(&mut self) {
@@ -5814,24 +5814,26 @@ impl App {
             .with_payload(cwd.to_string())
     }
 
-    /// Recents plus the typed path, ranked by match quality then recency.
-    ///
-    /// The typed path is always a row when the input is non-empty and isn't
-    /// already a recent, so Enter never submits something that isn't on the
-    /// list. Ranking is what disambiguates: a typed path that *is* a directory
-    /// (or looks like a path, on a remote we refuse to stat per keystroke)
-    /// ranks as an exact/basename candidate; a bare name we haven't confirmed
-    /// sits last, so typing `sys` still highlights `~/.system-config`.
+    /// Rank recents and confirmed directories by match quality then recency.
     fn ranked_workdir_items(
         &self,
         recents: &[String],
         typed: &str,
+        path: &str,
         host: &HostId,
     ) -> Vec<PickerItem> {
+        let confirmed = !path.is_empty()
+            && if self.persistence.is_none() && self.is_direct_local(host) {
+                (self.dir_exists)(&cm_core::paths::expand_home(path, &self.home_dir))
+            } else {
+                self.launcher.confirmed_directory(path)
+            };
+        let exact = |cwd: &str| cwd.trim_end_matches('/') == path.trim_end_matches('/');
         let n = recents.len() as i32;
         let mut items: Vec<PickerItem> = recents
             .iter()
             .enumerate()
+            .filter(|(_, cwd)| path.is_empty() || confirmed || !exact(cwd))
             .map(|(i, cwd)| {
                 let recency = n - i as i32;
                 let score = if typed.is_empty() {
@@ -5843,28 +5845,10 @@ impl App {
             })
             .collect();
 
-        if !typed.is_empty() {
-            let path = canonicalize_typed_workdir(typed);
-            let dup = recents
-                .iter()
-                .any(|r| r.trim_end_matches('/') == path.trim_end_matches('/'));
-            if !dup {
-                // Cheap local stat only — never an RTT on a keystroke (§9).
-                // Remote: a path-like query ranks as a candidate without
-                // asking the host; a bare name sits last.
-                let known_dir = self.persistence.is_none()
-                    && self.is_direct_local(host)
-                    && (self.dir_exists)(&cm_core::paths::expand_home(&path, &self.home_dir));
-                let candidate = known_dir
-                    || ((self.persistence.is_some() || !self.is_direct_local(host))
-                        && typed_looks_like_path(typed));
-                let score = if candidate {
-                    workdir_match_quality(typed, &path) * 1000
-                } else {
-                    0
-                };
-                items.push(Self::workdir_item(&path).with_score(score));
-            }
+        if confirmed && !recents.iter().any(|cwd| exact(cwd)) {
+            items.push(
+                Self::workdir_item(path).with_score(workdir_match_quality(typed, path) * 1000),
+            );
         }
 
         items.sort_by_key(|item| std::cmp::Reverse(item.score));
@@ -5896,13 +5880,14 @@ impl App {
         {
             recents.push(cwd);
         }
-        let mut items = self.ranked_workdir_items(&recents, typed.trim(), &host);
+        let prefix = canonicalize_typed_workdir(&typed);
+        let mut items = self.ranked_workdir_items(&recents, typed.trim(), &prefix, &host);
         let mut seen: std::collections::HashSet<_> = items
             .iter()
             .filter_map(|i| i.payload.as_ref())
             .map(|p| p.trim_end_matches('/').to_owned())
             .collect();
-        for path in &self.launcher.matches {
+        for path in self.launcher.suggestions(&prefix) {
             let dir = path.trim_end_matches('/');
             if seen.insert(dir.to_owned()) {
                 let mut item = Self::workdir_item(dir);

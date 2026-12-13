@@ -503,8 +503,7 @@ pub(in crate::app) struct Picker {
     /// Reset whenever the filter text changes.
     pub user_selected: bool,
     /// If true, Enter falls back to `SubmitFree` with the raw input only when
-    /// the filtered list is empty. Used by the workdir picker, which injects
-    /// the typed path as a ranked row so Enter is almost always `Submit`.
+    /// the filtered list is empty.
     pub free_input: bool,
     pub inactive_input: bool,
     /// Transient error shown under the search line (e.g. "not a directory").
@@ -661,8 +660,7 @@ impl Picker {
                 // highlighted row and the submitted item can never disagree even
                 // if a future item-mutation path forgets to fix up the cursor.
                 // Free-input falls back to `SubmitFree` with the raw text only
-                // when the filtered list is empty (the workdir picker injects
-                // the typed path as a row, so this is the empty-input case).
+                // when the filtered list is empty.
                 if !filtered.is_empty() {
                     return PickerEvent::Submit(filtered[self.cursor.min(filtered.len() - 1)]);
                 }
