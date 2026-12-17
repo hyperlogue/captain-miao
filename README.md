@@ -237,6 +237,16 @@ conversations still managed on the selected host.
 
 Press `Space h` to add an SSH host and configure `miao-server`.
 Remote sessions continue running when your network drops or your computer sleeps.
+During automatic reconnection, the dashboard keeps the last known status and
+marks affected rows with `↻`. The Sessions title shows how many commands are
+queued. You can keep working on other hosts while the list refreshes.
+
+Queued commands run against their original sessions after the server confirms
+the current list. If a session has ended or been replaced, the dashboard skips
+the command and tells you why. For example, pressing `X` twice queues one close.
+The queue holds up to 64 commands. Quitting clears it. Manually disconnecting
+a host or changing its connection settings cancels that host's commands.
+
 Press `Enter` on a detached session to reconnect.
 In the Hosts panel, press `c` to disconnect an SSH connection, and `c` again to reconnect.
 Remote pooled sessions continue running while disconnected.

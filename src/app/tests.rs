@@ -8,6 +8,7 @@ use super::format::{ansi_to_lines, default_dir_emoji_and_color, format_coarse_ag
 use super::{Action, App, Cursor, InputMode};
 
 mod launch_options;
+mod reconnect;
 mod resume_options;
 
 // =============================================================================
@@ -4466,12 +4467,9 @@ fn reattaching_rejects_stale_reports_and_revokes_a_deferred_close() {
     row.pool_session = Some(token.into());
     row.window_id = None;
     d.set_sessions(vec![row.clone()]);
-    d.app
-        .backends
-        .push(Backend::Remote(RemoteBackend::unconnected_for_tests(
-            host.clone(),
-            vec![row.clone()],
-        )));
+    let remote = RemoteBackend::unconnected_for_tests(host.clone(), vec![row.clone()]);
+    remote.simulate_link_for_tests(crate::backend::ConnState::Connected, true);
+    d.app.backends.push(Backend::Remote(remote));
     d.app.on_window_close = crate::config::OnWindowClose::Close;
     let hup = |id: Option<&str>| DetachReport {
         host: host.0.clone(),
@@ -5099,12 +5097,9 @@ fn a_queued_close_takes_its_row_with_it_immediately() {
     // no connection, so what the row does next is the dashboard's own doing.
     away.attached = Some(true);
     d.set_sessions(vec![away.clone()]);
-    d.app
-        .backends
-        .push(Backend::Remote(RemoteBackend::unconnected_for_tests(
-            host.clone(),
-            vec![away],
-        )));
+    let remote = RemoteBackend::unconnected_for_tests(host.clone(), vec![away]);
+    remote.simulate_link_for_tests(crate::backend::ConnState::Connected, true);
+    d.app.backends.push(Backend::Remote(remote));
     d.app.on_window_close = crate::config::OnWindowClose::Close;
     d.app.record_window_binding(
         host.clone(),
@@ -5539,21 +5534,34 @@ fn reconnect_sweep_only_reattaches_expected_sessions() {
 
     // First sighting of the host is the *initial* connect, not a reconnect:
     // startup recovery is the binding re-seed's job, so nothing is queued.
-    assert!(d.app.reattach_targets(&host, None, 0).is_empty());
+    assert!(
+        d.app
+            .reattach_targets(&host, crate::backend::BindingSource::MiaoServer, None, 0)
+            .is_empty()
+    );
     // An unchanged epoch means the host never dropped.
-    assert!(d.app.reattach_targets(&host, Some(3), 3).is_empty());
+    assert!(
+        d.app
+            .reattach_targets(&host, crate::backend::BindingSource::MiaoServer, Some(3), 3)
+            .is_empty()
+    );
 
     // A real reconnect brings back exactly what was open — `cm-1`, not `cm-2`,
     // which the user never attached to.
     assert_eq!(
-        d.app.reattach_targets(&host, Some(0), 1),
+        d.app
+            .reattach_targets(&host, crate::backend::BindingSource::MiaoServer, Some(0), 1),
         vec!["cm-1".to_string()]
     );
 
     // A deliberate `D` retires the expectation for good, so a later reconnect
     // leaves that session detached — the whole point of tracking intent.
     d.app.window_bindings.remove(&host, "cm-1");
-    assert!(d.app.reattach_targets(&host, Some(1), 2).is_empty());
+    assert!(
+        d.app
+            .reattach_targets(&host, crate::backend::BindingSource::MiaoServer, Some(1), 2)
+            .is_empty()
+    );
 }
 
 /// A host's flags are its own: when the host serves them, the dashboard adopts

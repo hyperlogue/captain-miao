@@ -32,6 +32,7 @@ mod announcements;
 mod bindings;
 mod confirm;
 mod dashboard_state;
+mod deferred;
 mod diagnostics;
 mod dir_edit;
 mod draw;
@@ -87,7 +88,9 @@ use self::format::{
     contains_ci, format_coarse_age, format_relative_time, last_prompt_text, random_session_name,
 };
 use self::picker::{Picker, PickerItem};
-use crate::backend::{Backend, BackendEvents, ConnState, KillOutcome, RemoteBackend, Transport};
+use crate::backend::{
+    Backend, BackendEvents, BindingSource, ConnState, KillOutcome, RemoteBackend, Transport,
+};
 use crate::config;
 
 /// Whether remote (SSH) host support is compiled in — the `remote` cargo
@@ -940,6 +943,7 @@ pub(super) struct App {
     launch_notices: HashMap<String, notifications::NotificationId>,
     pending_flags: HashMap<FlagKey, HostSessionFlags>,
     pending_actions: std::collections::VecDeque<Action>,
+    deferred: std::collections::VecDeque<deferred::Pending>,
     restart_ready: std::collections::VecDeque<restart::Opened>,
     pub(in crate::app) notifications: notifications::Notifications,
     /// Notification history, capped and memory-only.
@@ -1101,8 +1105,7 @@ pub(super) struct App {
     /// the UI thread outside `block_in_place`. The *delay* on top is what makes
     /// a terminal quitting non-destructive — see the constant.
     ///
-    /// Each entry's row is already presumed dead, so the queue is a list of
-    /// signals still owed, not of rows still shown.
+    /// A stale row stays visible while its close waits for reconnection.
     pub(super) pending_session_close: Vec<PendingClose>,
     /// A new legacy pool reservation whose window closed before the host
     /// published its launcher key. Only its original daemon may confirm it.
@@ -1150,9 +1153,8 @@ pub(super) struct App {
     pub(super) backend_events: Vec<BackendEvents>,
     /// The clipboard bridge's server child — see [`ClipboardSupervisor`].
     pub(super) clipboard_server: ClipboardSupervisor,
-    /// Last-seen reconnect counter per remote host. A bump means the host went
-    /// Disconnected → Connected, which fires the auto-reattach sweep (§7).
-    pub(super) reconnect_epochs: HashMap<HostId, u64>,
+    /// Last subscription snapshots incorporated into the displayed rows.
+    reconnect_epochs: HashMap<(HostId, BindingSource), u64>,
     /// `(host, pool_session)` pairs whose attach window the run loop should
     /// respawn — filled by the reconnect sweep, drained like
     /// `failed_launch_focus_queue` (the reload has no terminal access).
@@ -1500,10 +1502,8 @@ pub(crate) const ATTACH_STARTUP_GRACE: Duration = Duration::from_secs(10);
 /// terminal quit that ends every session on the host — the exact thing pooling
 /// exists to prevent.
 ///
-/// None of it is on screen. The row is presumed dead when the close is *queued*
-/// (`apply_detach_reports`), not when it fires, so this second is a delay on the
-/// signal alone — a guard the user waits out is indistinguishable from a slow
-/// dashboard, and the row it leaves behind is a misleading one at that.
+/// A live row is presumed dead when the close is queued. During reconnect
+/// the dashboard first waits for the server to confirm the original target.
 const CLOSE_ON_WINDOW_CLOSE_DELAY: Duration = Duration::from_secs(1);
 
 /// One session waiting out [`CLOSE_ON_WINDOW_CLOSE_DELAY`] before it is ended.
@@ -1511,6 +1511,7 @@ pub(super) struct PendingClose {
     pub(super) host: HostId,
     pub(super) key: state::SessionKey,
     token: String,
+    reservation: Option<crate::backend::Reservation>,
     /// When the kill may go out. Compared against a caller-supplied `now`, so
     /// the wait is testable without one.
     pub(super) due: Instant,
@@ -1859,6 +1860,7 @@ impl App {
             launch_notices: HashMap::new(),
             pending_flags: HashMap::new(),
             pending_actions: Default::default(),
+            deferred: Default::default(),
             restart_ready: Default::default(),
             recent_dirs_cache: HashMap::new(),
             workdir_generation: 0,
@@ -2157,6 +2159,9 @@ impl App {
             .sessions
             .iter()
             .filter_map(|s| {
+                if self.session_reconnecting(s) {
+                    return None;
+                }
                 let wid = self.window_id_for_session(s)?;
                 self.pending_flag_restores
                     .get(&wid)
@@ -2857,7 +2862,9 @@ impl App {
                     self.clear_completions();
                 }
                 self.resume_cache.remove(&host);
-                self.reconnect_epochs.remove(&host);
+                self.reconnect_epochs.retain(|(h, _), _| h != &host);
+                self.cancel_deferred_for_host(&host);
+                self.pending_session_close.retain(|p| p.host != host);
             }
         }
         // Removed backends were retired before dialing their replacements,
@@ -3345,6 +3352,9 @@ impl App {
             .map(|s| (flag_key(s), s.status.clone()))
             .collect();
 
+        // Sample before reading the rows. If a snapshot races this reload,
+        // its dirty signal causes another pass before commands can use it.
+        let epochs = self.ready_session_epochs();
         let fresh = self.collect_sessions();
         // Keep the pre-reload rows so a departed one (its state file vanished —
         // crash / SIGKILL, not a clean kill) can have its held pane reaped: on a
@@ -3397,7 +3407,7 @@ impl App {
         self.window_bindings.retain_expected(|binding| {
             live_bindings.contains(binding) || reconnecting.contains(&binding.host)
         });
-        self.sweep_reconnected_hosts();
+        self.sweep_reconnected_hosts(epochs);
         // Bring a just-failed launch's held window to the foreground exactly
         // once — on the transition into `FailedToStart`. The run loop drains and
         // focuses (the launcher can't focus its own window). Computed before the
@@ -3650,11 +3660,8 @@ impl App {
         self.backends.iter().find(|b| &b.host_id() == host)
     }
 
-    /// Remote hosts bucketed by how usable each one is right now — the header's
-    /// whole connection surface. A disconnected host clears its mirror (no
-    /// rows), so this is the only place its state shows outside the hosts panel,
-    /// and per-host detail (including a `Failed` reason) deliberately stays one
-    /// `Space h` away so the header is glanceable at any host count (§9).
+    /// Connection tally for the header. Cached rows separately indicate
+    /// which session streams are still waiting for a fresh snapshot.
     ///
     /// Every remote host lands in exactly one bucket, so an all-zero tally means
     /// "no remote hosts at all" — which is what the header hides its whole host
@@ -3694,7 +3701,13 @@ impl App {
         self.backends
             .iter()
             .skip(1)
-            .filter(|b| b.awaiting_sessions())
+            .filter(|b| {
+                b.awaiting_sessions()
+                    && !self
+                        .sessions
+                        .iter()
+                        .any(|s| s.host == b.host_id() && self.session_reconnecting(s))
+            })
             .map(|b| b.host_id())
             .collect()
     }
@@ -3927,21 +3940,23 @@ impl App {
             {
                 match self.on_window_close {
                     config::OnWindowClose::Close => {
-                        // The row goes **now**, on the strength of a close that
-                        // is decided but not yet due — the same optimism
-                        // `run::start_kill` applies to `X`, moved from when the
-                        // request goes out to when it is settled. What the wait
-                        // below guards against is a *quitting terminal*, not a
-                        // user who might change their mind, so nothing about it
-                        // belongs on screen. A dashboard that dies inside the
-                        // wait takes the presumption with it exactly as it takes
-                        // the queued close, so the two can't disagree.
-                        if let Some(backend) = self.backend_for(&host) {
+                        // A live row can disappear immediately. Keep a cached one
+                        // visible until its subscription confirms the reservation.
+                        let reservation = match self.backend_for(&host) {
+                            Some(Backend::Remote(remote)) => {
+                                remote.reservation(&key, &report.token)
+                            }
+                            _ => None,
+                        };
+                        if !self.waiting_for_session(&host, &key)
+                            && let Some(backend) = self.backend_for(&host)
+                        {
                             backend.presume_killed(&key);
                         }
                         self.pending_session_close.push(PendingClose {
                             host: host.clone(),
                             key,
+                            reservation,
                             token: report.token.clone(),
                             due: Instant::now() + CLOSE_ON_WINDOW_CLOSE_DELAY,
                         });
@@ -4038,6 +4053,9 @@ impl App {
             let Some(remote) = p.launch.connected_owner(backend, now) else {
                 return false;
             };
+            if remote.recovering_after_wake() {
+                return true;
+            }
             let published = remote.confirmed_open(&p.token);
             if p.published.is_some() && published != p.published {
                 return false;
@@ -4050,14 +4068,20 @@ impl App {
             }
             true
         });
-        self.pending_session_close.retain(|p| {
-            if p.due <= now {
-                due.push((p.host.clone(), p.key.clone()));
-                false
-            } else {
-                true
+        for p in std::mem::take(&mut self.pending_session_close) {
+            if p.due > now || self.waiting_for_session(&p.host, &p.key) {
+                self.pending_session_close.push(p);
+                continue;
             }
-        });
+            if let Some(backend @ Backend::Remote(remote)) = self.backend_for(&p.host)
+                && (p.reservation.is_none()
+                    || remote.reservation(&p.key, &p.token) != p.reservation)
+            {
+                backend.unpresume_killed(&p.key);
+                continue;
+            }
+            due.push((p.host, p.key));
+        }
         due
     }
 
@@ -4068,6 +4092,7 @@ impl App {
         let now = Instant::now();
         self.pending_session_close
             .iter()
+            .filter(|p| !self.waiting_for_session(&p.host, &p.key))
             .map(|p| p.due)
             .chain(
                 self.unconfirmed_window_closes
@@ -4189,12 +4214,8 @@ impl App {
     /// tab whose occupant now decides its own fate — sessions spawn `hold:
     /// false`, so a launcher or attach that returns takes the window with it,
     /// and one still on screen is one still running or deliberately held. A
-    /// departed *remote* row is only
-    /// reaped when its host is still `Connected` — a disconnect clears the mirror
-    /// (every row departs) yet the pool session and its local attach window live
-    /// on, and reconnect brings the row back, so tearing that attach window down
-    /// would be wrong. `FailedToStart` rows never reach here: their launcher is
-    /// alive holding the error, so the row hasn't departed.
+    /// departed remote row can only be reaped once its subscription
+    /// reports again. Failed launchers holding an error still have a row.
     pub(super) fn reap_departed_windows(
         &mut self,
         prev_sessions: &[LauncherState],
@@ -4216,28 +4237,16 @@ impl App {
             if self.foreign_terminal(s).is_some() {
                 continue;
             }
-            // Tower keeps its workers through a miao-server upgrade. Its own
-            // subscription can also reconnect while miao-server stays online.
-            let backend = self.backend_for(&s.host);
-            // Switching to Tower stops observing the legacy pool. Its running
-            // sessions and attachment windows still belong to their users.
-            if backend.is_some_and(Backend::is_ssh_tower) && !crate::backend::is_tower_key(&s.key())
-            {
+            // A backend switch or a missing subscription cannot confirm an
+            // exit. Explicitly removing a host still reaps orphaned windows.
+            if crate::backend::is_tower_key(&s.key()) && self.upgrading.contains(&s.host) {
                 continue;
             }
-            if crate::backend::is_tower_key(&s.key())
-                && (self.upgrading.contains(&s.host)
-                    || matches!(backend, Some(Backend::Remote(remote)) if !remote.tower_reported()))
+            if let Some(Backend::Remote(remote)) = self.backend_for(&s.host)
+                && remote
+                    .session_epoch(BindingSource::remote(&s.key()))
+                    .is_none()
             {
-                continue;
-            }
-            // A departed row on a host that is merely *unreachable* is not
-            // evidence the session died: a disconnect clears the mirror (every
-            // row departs) while the pooled session and its local attach window
-            // live on, and reconnect brings the row back. A host that's gone
-            // from the configuration entirely can't bring anything back, so its
-            // orphaned window is reaped.
-            if backend.is_some_and(|b| !b.conn_state().is_connected()) {
                 continue;
             }
             // Only windows the dashboard itself created are reaped, and the
@@ -4665,23 +4674,6 @@ impl App {
         })
     }
 
-    /// Every detached pooled session that is free to take, as the
-    /// `(host, pool_session)` pairs an attach needs. The manual half of the
-    /// reconnect sweep's work list, and deliberately built from the same
-    /// `detached_kind` the rows are drawn from: what the list attaches is
-    /// exactly what the table marks as detached-and-free.
-    ///
-    /// Filtered on the whole session set rather than the visible one — a search
-    /// filter narrows what you're *looking at*, not what "all" means (`Space E`
-    /// restart-all reads the same way).
-    pub(super) fn attach_all_targets(&self) -> Vec<(HostId, String)> {
-        self.sessions
-            .iter()
-            .filter(|s| self.detached_kind(s) == Some(format::Detached::Free))
-            .filter_map(|s| Some((s.host.clone(), s.pool_session.clone()?)))
-            .collect()
-    }
-
     // =============================================================================
     // Host upgrades
     // =============================================================================
@@ -4840,7 +4832,17 @@ impl App {
     /// running, `D` puts any of them back, and it is the same thing the
     /// reconnect sweep does unprompted.
     pub(super) fn request_attach_all(&mut self) -> Option<Action> {
-        let targets = self.attach_all_targets();
+        // Include filtered-out rows, as restart-all does. Recheck held windows
+        // on the fresh snapshot before a deferred non-stealing attach.
+        let targets: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                self.is_detached_row(s)
+                    && (s.attached != Some(true) || self.session_reconnecting(s))
+            })
+            .cloned()
+            .collect();
         if targets.is_empty() {
             let held = self
                 .sessions
@@ -4861,7 +4863,12 @@ impl App {
             self.set_status(msg, false);
             return None;
         }
-        Some(Action::AttachAll { targets })
+        let ready: Vec<_> = targets
+            .into_iter()
+            .filter(|s| !self.defer_session_command(s, keymap::Command::AttachAll))
+            .filter_map(|s| Some((s.host, s.pool_session?)))
+            .collect();
+        (!ready.is_empty()).then_some(Action::AttachAll { targets: ready })
     }
 
     // =============================================================================
@@ -4908,25 +4915,25 @@ impl App {
         "(loading…)".to_string()
     }
 
-    /// Queue an attach window for every session on a just-reconnected host that
-    /// the dashboard expects to be attached to but isn't (§7).
-    ///
-    /// Fires on the `Disconnected → Connected` edge only, tracked by each
-    /// backend's reconnect epoch, so a laptop-sleep or broken-pipe reconnect
-    /// restores the whole working set in one go — while a session the user
-    /// deliberately detached with `D` stays detached (the `D` cleared its
-    /// expectation).
-    pub(super) fn sweep_reconnected_hosts(&mut self) {
-        let epochs: Vec<(HostId, u64)> = self
-            .backends
-            .iter()
-            .filter_map(|b| match b {
-                Backend::Remote(r) => Some((b.host_id(), r.reconnect_epoch())),
-                Backend::Local(_) => None,
-            })
-            .collect();
-        for (host, epoch) in epochs {
-            let previous = self.reconnect_epochs.insert(host.clone(), epoch);
+    fn ready_session_epochs(&self) -> Vec<(HostId, BindingSource, u64)> {
+        let mut ready = Vec::new();
+        for backend in &self.backends {
+            if let Backend::Remote(remote) = backend {
+                for source in [BindingSource::MiaoServer, BindingSource::Tower] {
+                    if let Some(epoch) = remote.session_epoch(source) {
+                        ready.push((backend.host_id(), source, epoch));
+                    }
+                }
+            }
+        }
+        ready
+    }
+
+    /// Consume each reconnect only after reading the replacement rows. A
+    /// mixed host can restore its two subscriptions at different times.
+    fn sweep_reconnected_hosts(&mut self, epochs: Vec<(HostId, BindingSource, u64)>) {
+        for (host, source, epoch) in epochs {
+            let previous = self.reconnect_epochs.insert((host.clone(), source), epoch);
             if previous.is_some_and(|old| epoch > old)
                 && self.backend_for(&host).is_some_and(Backend::is_ssh_tower)
             {
@@ -4937,7 +4944,7 @@ impl App {
                     self.sync_workdir_picker_list();
                 }
             }
-            let targets = self.reattach_targets(&host, previous, epoch);
+            let targets = self.reattach_targets(&host, source, previous, epoch);
             self.pending_reattach
                 .extend(targets.into_iter().map(|t| (host.clone(), t)));
         }
@@ -4954,6 +4961,7 @@ impl App {
     pub(super) fn reattach_targets(
         &self,
         host: &HostId,
+        source: BindingSource,
         previous: Option<u64>,
         epoch: u64,
     ) -> Vec<String> {
@@ -4963,7 +4971,14 @@ impl App {
         let live: HashSet<&str> = self
             .sessions
             .iter()
-            .filter(|s| &s.host == host)
+            .filter(|s| &s.host == host && BindingSource::remote(&s.key()) == source)
+            .filter(|s| !self.session_reconnecting(s) && !self.has_deferred_window_action(s))
+            .filter(|s| {
+                !self
+                    .pending_session_close
+                    .iter()
+                    .any(|p| p.host == s.host && p.key == s.key())
+            })
             .filter_map(|s| s.pool_session.as_deref())
             .collect();
         self.window_bindings
@@ -4989,11 +5004,16 @@ impl App {
             return None;
         }
         let s = self.selected_session()?;
-        let action = self.focus_or_attach(&s);
-        if action.is_some()
-            && let Some(key) = self.selected_key()
-        {
-            self.clear_follow_up(key);
+        self.focus_session(&s)
+    }
+
+    fn focus_session(&mut self, s: &LauncherState) -> Option<Action> {
+        if self.defer_session_command(s, keymap::Command::FocusSelected) {
+            return None;
+        }
+        let action = self.focus_or_attach(s);
+        if action.is_some() {
+            self.clear_follow_up(flag_key(s));
         }
         action
     }
@@ -5013,7 +5033,7 @@ impl App {
             .position(|s| matches_key(s, key))?;
         self.select_table_row(launch::TableRow::Session(idx));
         let s = self.selected_session()?;
-        self.focus_or_attach(&s)
+        self.focus_session(&s)
     }
 
     pub(super) fn selected_cwd(&self) -> Option<String> {
@@ -5099,11 +5119,7 @@ impl App {
         }
     }
 
-    pub(super) fn toggle_session_flag(&mut self, flag: SessionFlag) {
-        let Some(key) = self.selected_key() else {
-            return;
-        };
-        // `pid` (a copy) labels the status line; `key` keys flags.
+    pub(super) fn toggle_session_flag(&mut self, key: FlagKey, flag: SessionFlag) {
         let pid = key.1;
         let was = self.flags_of(&key);
         // Every flag is a sort key, and this one operation wants different
@@ -5116,7 +5132,9 @@ impl App {
             // don't ride it down — advance to the session that sat just after
             // it (or just before, when it sat at the end). Falls back to the row
             // itself when it has no neighbour.
-            SessionFlag::FollowUp if was.follow_up => {
+            SessionFlag::FollowUp
+                if was.follow_up && self.selected_key().as_ref() == Some(&key) =>
+            {
                 Cursor::Follow(self.neighbor_of_selected().unwrap_or_else(|| key.clone()))
             }
             // Pin / marking needs-input: the row floats up and the cursor rides

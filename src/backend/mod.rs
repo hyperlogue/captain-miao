@@ -991,6 +991,17 @@ pub(crate) struct PublishedOpen {
     tower_lifetime: Option<u64>,
 }
 
+/// The same reservation can survive a new subscription. Tower may also
+/// reuse the same ID for a new worker, unlike a pool reservation name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reservation {
+    Pool,
+    Tower {
+        generation: Option<u64>,
+        registered_at: u64,
+    },
+}
+
 /// A host's account of a launcher binding, before optimistic UI filtering.
 /// Unknown covers a disconnected host or one that has not sent a snapshot.
 #[derive(Debug, Clone, PartialEq)]
@@ -1001,7 +1012,7 @@ pub(crate) enum BindingPresence {
 }
 
 /// The host snapshot that can confirm a reservation's binding token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BindingSource {
     Local,
     MiaoServer,
@@ -1009,6 +1020,14 @@ pub(crate) enum BindingSource {
 }
 
 impl BindingSource {
+    pub(crate) fn remote(key: &SessionKey) -> Self {
+        if is_tower_key(key) {
+            Self::Tower
+        } else {
+            Self::MiaoServer
+        }
+    }
+
     pub(crate) fn owns_binding(self, row: &LauncherState, token: &str) -> bool {
         row.binding_token() == Some(token)
             && match self {
@@ -1105,17 +1124,8 @@ impl Backend {
         }
     }
 
-    /// Whether this host's sessions are still on their way: it is dialing, or
-    /// the link is up but its first `Snapshot` has yet to land. Either way the
-    /// host contributes no rows *yet*, which is what the session table's
-    /// trailing "loading" line stands in for (`draw::connecting_row_label`).
-    ///
-    /// The second half is not a refinement but the larger half of the window:
-    /// `Connected` is stored the moment the socket answers, a full round trip
-    /// before the handshake and subscribe that actually fetch the sessions. Read
-    /// off `conn_state` alone, the line therefore vanished while the rows were
-    /// still in flight — briefly presenting a host with nothing to show as a
-    /// host with nothing on it.
+    /// The primary subscription is dialing or waiting for its snapshot.
+    /// On reconnect the last rows remain visible throughout this interval.
     ///
     /// A `Failed` or `Disconnected` host is deliberately **not** loading: it has
     /// stopped, not started, and the header tally plus the hosts panel are where
@@ -1311,7 +1321,7 @@ impl Backend {
         });
     }
 
-    /// Live sessions on this host (those with a current state file).
+    /// Last known sessions for display. A remote snapshot can be stale.
     pub(crate) fn list_sessions(&self) -> Vec<LauncherState> {
         match self {
             Backend::Local(h) => h.list_sessions(),
@@ -1390,7 +1400,7 @@ impl Backend {
             }
             // A legacy daemon can acknowledge SIGTERM even when its agent
             // catches the signal and survives. Never use the filtered UI rows
-            // as proof of death; a disconnect's empty mirror is not proof either.
+            // as proof of death; a disconnected mirror is not proof either.
             let removed = tokio::time::timeout(SESSION_REMOVAL_TIMEOUT, async {
                 loop {
                     let gone = match &remote {
@@ -1769,6 +1779,12 @@ pub(crate) mod test_support {
             self.backend.mirrored.store(true, Ordering::Relaxed);
         }
 
+        pub(crate) fn reconnect(&self) {
+            self.backend.reconnect_epoch.fetch_add(1, Ordering::Relaxed);
+            self.backend
+                .simulate_link_for_tests(ConnState::Connected, false);
+        }
+
         pub(crate) async fn recv(&mut self) -> (ClientFrame, oneshot::Sender<ServerFrame>) {
             let request = self.requests.recv().await.expect("backend dropped");
             (request.frame, request.reply)
@@ -1889,14 +1905,8 @@ pub(crate) struct RemoteBackend {
     /// Read through [`BackendEvents`], the same handle a local backend's fs
     /// watcher feeds — these off-thread updates fire no filesystem event.
     dirty: Arc<AtomicBool>,
-    /// Whether the mirror holds this host's *account of itself* — set when a
-    /// `Snapshot` lands, cleared with the mirror when the link drops.
-    ///
-    /// Distinct from `conn == Connected`, which is stored after Subscribe,
-    /// before the first Snapshot arrives. In that window a
-    /// host has an empty mirror and nothing saying so, which is what the
-    /// dashboard's trailing "loading" line exists to prevent — see
-    /// [`Backend::awaiting_sessions`].
+    /// True from Snapshot until link loss. The rows outlive this bit so the
+    /// dashboard can display them while waiting for a replacement snapshot.
     mirrored: Arc<AtomicBool>,
     /// Bumped on each `Disconnected → Connected` transition. The dashboard
     /// compares it against what it last saw to fire the auto-reattach sweep
@@ -1967,9 +1977,8 @@ fn live_rows(
 impl RemoteBackend {
     /// Start mirroring a server over `transport`. Returns immediately; the
     /// mirror fills once the background task connects and receives the snapshot.
-    /// Connection failure leaves an empty mirror (host shows as having no
-    /// sessions); the task then retries with backoff, re-snapshotting on each
-    /// reconnect, until the backend is dropped.
+    /// On failure the last snapshot stays visible while the task retries
+    /// with backoff until the backend is dropped.
     pub(crate) fn connect(transport: Transport, host: HostId) -> Arc<Self> {
         Self::start(transport, host, false, false)
     }
@@ -2323,6 +2332,37 @@ impl RemoteBackend {
         self.reconnect_epoch.load(Ordering::Relaxed)
     }
 
+    /// A handshake alone cannot validate an operation on a cached row. In
+    /// mixed mode each subscription can go down and recover independently.
+    pub(crate) fn session_epoch(&self, source: BindingSource) -> Option<u64> {
+        if self.recovering_after_wake() {
+            return None;
+        }
+        match source {
+            BindingSource::MiaoServer
+                if self.mirrored.load(Ordering::Acquire) && self.conn_state().is_connected() =>
+            {
+                Some(self.reconnect_epoch())
+            }
+            BindingSource::Tower
+                if self.ssh_tower().is_none() || self.conn_state().is_connected() =>
+            {
+                self.tower.as_ref()?.snapshot_epoch()
+            }
+            _ => None,
+        }
+    }
+
+    /// Identify a row even while stale or optimistically hidden. Callers must
+    /// wait for a live session_epoch before treating this as confirmation.
+    pub(crate) fn reservation(&self, key: &SessionKey, token: &str) -> Option<Reservation> {
+        if is_tower_key(key) {
+            return self.tower.as_ref()?.reservation(key, token);
+        }
+        let rows = self.mirror.lock().unwrap();
+        (rows.get(key)?.binding_token() == Some(token)).then_some(Reservation::Pool)
+    }
+
     /// The host's sessions from `miao-server` and from its Tower. Those on
     /// the backend new sessions do not use are marked for a restart; nothing
     /// is done to them.
@@ -2350,9 +2390,11 @@ impl RemoteBackend {
         if let Some(tower) = self.tower.as_ref().filter(|tower| tower.enabled) {
             return tower.confirmed_open(token);
         }
-        self.mirror
-            .lock()
-            .unwrap()
+        let mirror = self.mirror.lock().unwrap();
+        if !self.mirrored.load(Ordering::Relaxed) {
+            return None;
+        }
+        mirror
             .iter()
             .find(|(_, row)| row.pool_session.as_deref() == Some(token))
             .map(|(key, _)| PublishedOpen {
@@ -2595,6 +2637,9 @@ impl RemoteBackend {
     /// The Tower that runs the session `key` names, and its id there.
     fn tower_session(&self, key: &SessionKey) -> Option<(&tower_remote::TowerLink, String)> {
         let tower = self.tower.as_deref()?;
+        if !tower.reported() {
+            return None;
+        }
         Some((tower, tower.id(key)?))
     }
 
@@ -3143,7 +3188,7 @@ struct ConnectionShared {
 /// Own a [`RemoteBackend`]'s connection for its whole lifetime, reconnecting on
 /// loss. Each iteration establishes the transport, then [`serve_connected`]s one connection
 /// (handshake → subscribe → multiplex the pushed stream into the mirror with
-/// request/response by `req_id`). On loss it clears the mirror, marks the host
+/// request/response by `req_id`). On loss it invalidates the mirror, marks the host
 /// disconnected, and retries with exponential backoff — until [`serve_connected`] reports
 /// the `RemoteBackend` was dropped, when the task exits.
 async fn connection_task(
@@ -3379,6 +3424,13 @@ async fn connection_task(
                 }
             }
         };
+        // Invalidate before waiting for SSH cleanup. Keep the last rows until
+        // Snapshot replaces them together, including an authoritative empty list.
+        {
+            let _rows = mirror.lock().unwrap();
+            mirrored.store(false, Ordering::Release);
+            dirty.store(true, Ordering::Relaxed);
+        }
         forward_setup.shutdown().await;
         // Forget remembered deploy failures and refusals only once the host has
         // *demonstrably* worked — which means the handshake and subscribe both
@@ -3396,16 +3448,6 @@ async fn connection_task(
         }
         if let Some(forwards) = &forwards {
             forwards.disconnected().await;
-        }
-        // The mirror is now stale; clear it so the host shows no (misleading)
-        // rows while disconnected. A fresh `Snapshot` refills it on reconnect.
-        // `store(Disconnected)` below flips `dirty` so the cleared rows redraw.
-        {
-            let mut mirror = mirror.lock().unwrap();
-            // Share the lock with binding_presence: a disconnect is unknown,
-            // never an authoritative report that a replacement disappeared.
-            mirrored.store(false, Ordering::Relaxed);
-            mirror.clear();
         }
         // Discard presumptions for this daemon's rows. Tower's independent
         // subscription can still be up and waiting for its own kill to finish.
@@ -4103,7 +4145,7 @@ async fn serve_protocol(
                             presumed_attached.lock().unwrap().clear();
                             // The mirror now *is* the host's account of itself, so
                             // the dashboard can stop saying rows are on their way.
-                            mirrored.store(true, Ordering::Relaxed);
+                            mirrored.store(true, Ordering::Release);
                             // The mirror changed off-thread; wake the dashboard loop.
                             dirty.store(true, Ordering::Relaxed);
                         }
@@ -6499,6 +6541,7 @@ fi
         listener: UnixListener,
         snapshots: Vec<Vec<LauncherState>>,
         mut drop_between: mpsc::UnboundedReceiver<()>,
+        subscribed: mpsc::UnboundedSender<()>,
     ) {
         let n = snapshots.len();
         for (i, snap) in snapshots.into_iter().enumerate() {
@@ -6518,7 +6561,12 @@ fi
             )
             .await
             .unwrap();
-            let _sub: Option<ClientFrame> = read_frame(&mut rd).await.unwrap();
+            let sub: Option<ClientFrame> = read_frame(&mut rd).await.unwrap();
+            assert!(matches!(sub, Some(ClientFrame::Subscribe)));
+            if i > 0 {
+                subscribed.send(()).unwrap();
+                drop_between.recv().await.unwrap();
+            }
             write_frame(&mut wr, &ServerFrame::Snapshot { sessions: snap })
                 .await
                 .unwrap();
@@ -6534,16 +6582,13 @@ fi
     }
 
     async fn wait_for_len(backend: &RemoteBackend, want: usize) {
-        let mut tries = 0;
-        while backend.list_sessions().len() != want {
-            tries += 1;
-            assert!(
-                tries < 300,
-                "mirror never reached {want} sessions (have {})",
-                backend.list_sessions().len()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while backend.list_sessions().len() != want {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("waiting for a snapshot with {want} sessions"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6956,13 +7001,15 @@ fi
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let (drop_tx, drop_rx) = mpsc::unbounded_channel();
+        let (subscribed, mut subscription) = mpsc::unbounded_channel();
         // First connection snapshots one session; after we force a drop, the
         // second connection snapshots two — proving a re-Hello/re-Subscribe and
         // a fresh Snapshot on reconnect.
         tokio::spawn(scripted_mock(
             listener,
-            vec![vec![test_state(1)], vec![test_state(1), test_state(2)]],
+            vec![vec![test_state(1)], vec![test_state(2), test_state(3)]],
             drop_rx,
+            subscribed,
         ));
 
         let backend =
@@ -6974,8 +7021,19 @@ fi
         // Force the server to drop the connection; the client must re-dial.
         drop_tx.send(()).unwrap();
 
+        tokio::time::timeout(Duration::from_secs(30), subscription.recv())
+            .await
+            .expect("waiting for replacement Subscribe")
+            .unwrap();
+        assert_eq!(backend.list_sessions()[0].key(), test_state(1).key());
+        assert_eq!(backend.session_epoch(BindingSource::MiaoServer), None);
+        assert!(!backend.reports_gone(&test_state(2).key()));
+
+        drop_tx.send(()).unwrap();
         wait_for_len(&backend, 2).await;
         assert_eq!(backend.conn_state(), ConnState::Connected);
+        assert_eq!(backend.session_epoch(BindingSource::MiaoServer), Some(1));
+        assert!(backend.reports_gone(&test_state(1).key()));
 
         let _ = std::fs::remove_file(&sock);
     }

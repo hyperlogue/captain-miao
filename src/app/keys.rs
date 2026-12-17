@@ -24,7 +24,7 @@ use crossterm::event::{
 };
 
 use crate::agent::{AgentKind, ResumeCandidate};
-use crate::state::{HostId, SessionStatus};
+use crate::state::{HostId, LauncherState, SessionStatus};
 use crate::terminal::TabTarget;
 
 use super::keymap::{Chord, Command};
@@ -296,18 +296,6 @@ impl App {
         }
     }
 
-    fn prepare_vcs(&mut self, push: bool) -> Option<Action> {
-        let Some(session) = self.selected_session() else {
-            self.set_status("no session selected".to_string(), true);
-            return None;
-        };
-        Some(Action::VcsPrepare {
-            host: session.host,
-            cwd: session.cwd,
-            push,
-        })
-    }
-
     fn handle_normal_key(&mut self, key: KeyEvent) -> Option<Action> {
         // Capture any half-typed chord and clear both flags up front, so an
         // unrelated key seen mid-sequence cancels it rather than being invisible
@@ -384,6 +372,21 @@ impl App {
     /// Execute a resolved keymap command. Split out from key dispatch so the
     /// same body serves any key (default or remapped) bound to the command.
     fn run_command(&mut self, cmd: Command) -> Option<Action> {
+        self.run_command_for(cmd, None)
+    }
+
+    /// Resolve actions on an explicit refreshed row when replaying a queued
+    /// command. Never move the cursor to dispatch an earlier keystroke.
+    pub(super) fn run_command_for(
+        &mut self,
+        cmd: Command,
+        refreshed: Option<LauncherState>,
+    ) -> Option<Action> {
+        let has_target = refreshed.is_some() || self.selected_session_ref().is_some();
+        let target = |app: &mut App| {
+            let s = refreshed.or_else(|| app.selected_session())?;
+            (!app.defer_session_command(&s, cmd)).then_some(s)
+        };
         match cmd {
             Command::SelectNext => {
                 self.select_next();
@@ -401,31 +404,27 @@ impl App {
             }
             Command::FocusSelected => self.focus_selected(),
             Command::NewSession => {
-                match self.selected_cwd() {
-                    Some(cwd) => Some(Action::NewSessionSplit {
-                        options: Default::default(),
-                        agent: self
-                            .launches
-                            .selected()
-                            .map(|p| p.request.agent)
-                            .or_else(|| self.selected_session_ref().map(|s| s.agent))
-                            .unwrap_or(self.new_session_agent),
-                        cwd,
-                        // Quick same-cwd new session opens on the *selected
-                        // session's* host, so `o` on a remote row starts another
-                        // session on that server (its pty pool) in the same
-                        // workdir. Falls back to local when nothing's selected.
-                        host: self.selected_host().cloned().unwrap_or_else(HostId::local),
-                        // `o` is the no-questions path — same cwd, straight to a
-                        // window. Isolation is a decision, so it lives on `O`'s
-                        // picker (`Ctrl-g`) where it can be seen before Enter.
-                        worktree: None,
-                    }),
-                    None => {
-                        self.open_workdir_picker();
-                        None
-                    }
-                }
+                let (agent, host, cwd) = if has_target {
+                    let s = target(self)?;
+                    (s.agent, s.host, s.cwd)
+                } else if let Some(launch) = self.launches.selected() {
+                    let window = &launch.request.window;
+                    (
+                        launch.request.agent,
+                        window.host.clone(),
+                        window.cwd.clone(),
+                    )
+                } else {
+                    self.open_workdir_picker();
+                    return None;
+                };
+                Some(Action::NewSessionSplit {
+                    options: Default::default(),
+                    agent,
+                    host,
+                    cwd,
+                    worktree: None,
+                })
             }
             Command::NewSessionPrompt => {
                 self.open_workdir_picker();
@@ -437,7 +436,7 @@ impl App {
                 host: self.default_host_or_local(),
             }),
             Command::ForkSession => {
-                let s = self.selected_session()?;
+                let s = target(self)?;
                 // Not every backend can branch a resume
                 // (`AgentCapabilities::fork`). Drop the key on one that
                 // can't, rather than run a plain resume under the name "fork" —
@@ -489,7 +488,7 @@ impl App {
                 }
             }
             Command::CloseSession => {
-                let s = self.selected_session()?;
+                let s = target(self)?;
                 // The local window to close alongside the signal, resolved through
                 // the binding: a local session's own window, an attached remote's
                 // `ssh attach` window, or `None` for a remote we aren't attached to
@@ -504,7 +503,7 @@ impl App {
                 })
             }
             Command::DetachRemote => {
-                let s = self.selected_session()?;
+                let s = target(self)?;
                 // Detach only makes sense for a **pooled** session we're
                 // attached to: an unpooled session *is* its window, so closing
                 // it would lose the session — that's `X`. Keyed on the *row*
@@ -537,6 +536,7 @@ impl App {
                 }
             }
             Command::MoveToTab => {
+                let s = target(self)?;
                 // zellij can't reparent a pane across tabs; the key is offered
                 // only when the backend supports the move.
                 if !self.capabilities.move_to_tab {
@@ -547,10 +547,10 @@ impl App {
                     );
                     return None;
                 }
-                self.selected_window_id().map(Action::FetchTabsForMove)
+                self.window_id_for_session(&s).map(Action::FetchTabsForMove)
             }
             Command::ShellTab => {
-                let s = self.selected_session()?;
+                let s = target(self)?;
                 Some(Action::OpenShellTab {
                     host: s.host,
                     cwd: s.cwd,
@@ -594,19 +594,19 @@ impl App {
                 None
             }
             Command::TogglePin => {
-                self.toggle_session_flag(SessionFlag::Pin);
+                let s = target(self)?;
+                self.toggle_session_flag(super::flag_key(&s), SessionFlag::Pin);
                 None
             }
             Command::ToggleFollowUp => {
+                let s = target(self)?;
                 // Only allow toggling "needs input" on sessions that are Idle
                 // (nothing else is happening, so marking makes sense) or already
                 // carry the needs-input overlay (so the user can clear it).
-                let allowed = self.selected_session_ref().is_some_and(|s| {
-                    self.is_follow_up(&super::flag_key(s))
-                        || matches!(s.status, SessionStatus::Idle | SessionStatus::Compacted)
-                });
+                let allowed = self.is_follow_up(&super::flag_key(&s))
+                    || matches!(s.status, SessionStatus::Idle | SessionStatus::Compacted);
                 if allowed {
-                    self.toggle_session_flag(SessionFlag::FollowUp);
+                    self.toggle_session_flag(super::flag_key(&s), SessionFlag::FollowUp);
                 } else {
                     self.set_status(
                         "needs-input only works on idle or needs-input sessions".to_string(),
@@ -654,8 +654,18 @@ impl App {
                 }
                 None
             }
-            Command::VcsPush => self.prepare_vcs(true),
-            Command::VcsPull => self.prepare_vcs(false),
+            Command::VcsPush | Command::VcsPull => {
+                if !has_target {
+                    self.set_status("no session selected".into(), true);
+                    return None;
+                }
+                let s = target(self)?;
+                Some(Action::VcsPrepare {
+                    host: s.host,
+                    cwd: s.cwd,
+                    push: cmd == Command::VcsPush,
+                })
+            }
             Command::Quit => {
                 self.should_quit = true;
                 None
@@ -693,7 +703,7 @@ impl App {
                 None
             }
             Command::StealAttach => {
-                let s = self.selected_session()?;
+                let s = target(self)?;
                 let Some(pool_session) = s.pool_session.clone() else {
                     self.set_status(
                         "Steal only applies to pooled sessions (this one owns its window)"
@@ -1371,7 +1381,7 @@ impl App {
             return None;
         }
         match payload {
-            ConfirmAction::Run(action) => return Some(action),
+            ConfirmAction::Run(action) => return self.confirmed_session_action(action),
             ConfirmAction::RemoveHost(host) => self.remove_confirmed_host(&host),
             ConfirmAction::ResetPreferences => self.reset_all_prefs(),
             ConfirmAction::DeleteForward { host, rule } => {

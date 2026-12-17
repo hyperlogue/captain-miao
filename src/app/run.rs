@@ -304,6 +304,9 @@ fn poll_vcs(app: &mut App, tx: &tokio::sync::mpsc::UnboundedSender<VcsMsg>) {
     let Some(session) = app.selected_session() else {
         return;
     };
+    if app.session_reconnecting(&session) {
+        return;
+    }
     let host = session.host.clone();
     let cwd = session.cwd.clone();
     let interval = VCS_DETAIL_POLL;
@@ -1743,7 +1746,12 @@ fn start_terminal_snapshot(app: &mut App) {
 }
 
 fn start_focus(app: &mut App, id: WindowId) {
-    let key = app.selected_key();
+    // Deferred focus can belong to a row other than the current selection.
+    let key = app
+        .sessions
+        .iter()
+        .find(|s| app.window_id_for_session(s).as_ref() == Some(&id))
+        .map(super::flag_key);
     start_focus_for(app, id, key);
 }
 
@@ -2570,7 +2578,12 @@ async fn drain_background_results(
     hosts_panel_open: &mut bool,
 ) -> bool {
     let mut redraw = app.poll_operations();
-    redraw |= sync_recovery_notices(app, &mut inboxes.recovery_notices);
+    if sync_recovery_notices(app, &mut inboxes.recovery_notices) {
+        // A successful wake probe resumes the same stream without a Snapshot.
+        // Pick up any pushes it served before releasing waiting commands.
+        *fs_dirty = true;
+        redraw = true;
+    }
     if redraw {
         app.write_window_bindings_file();
         app.save_session_snapshot();
@@ -3144,9 +3157,18 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
             last_tab_title = Some(tab_title);
         }
 
-        let poll_timeout = next_wakeup(&app, event_poll, settle_reload_at, logo_recompose_at);
+        let ready = if fs_dirty { None } else { app.ready_deferred() };
+        let poll_timeout = if ready.is_some() {
+            Duration::ZERO
+        } else {
+            next_wakeup(&app, event_poll, settle_reload_at, logo_recompose_at)
+        };
         let has_event = event::poll(poll_timeout)?;
-        if has_event || app.launches.has_activation() || !app.pending_actions.is_empty() {
+        if has_event
+            || ready.is_some()
+            || app.launches.has_activation()
+            || !app.pending_actions.is_empty()
+        {
             let maybe_action = if has_event {
                 let evt = event::read()?;
                 // Any input event can mutate state (selection, status, input mode,
@@ -3228,6 +3250,7 @@ async fn run_app(terminal: &mut DashboardTerminal) -> Result<()> {
                 app.pending_actions
                     .pop_front()
                     .or_else(|| app.take_launch_focus())
+                    .or_else(|| app.take_deferred(ready?))
             };
             if let Some(action) = maybe_action {
                 // Paint the keystroke's own effect (the confirm prompt closing,

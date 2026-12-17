@@ -711,11 +711,12 @@ the full sequence and re-runs it on every reconnect:
    fifteen-second deadline; the host becomes Connected after they succeed.
    Optional user forwards reconcile independently of protocol serving, so their
    SSH control operations cannot delay session updates.
-6. **Serve** — until drop. On any loss: kill the tunnel child, **clear the
-   mirror** (no stale rows), mark `Disconnected`/`Failed`, back off 500ms → 30s
-   (reset only after ≥20s healthy, so a flapping host can't storm), retry. Each
-   `Disconnected → Connected` edge bumps a **reconnect epoch**, which is what
-   the auto-reattach sweep watches (§7).
+6. **Serve** until the link drops. On loss, mark the mirror stale and keep
+   its rows for display. Tear down the tunnel child, mark the connection
+   `Disconnected` or `Failed` and retry with 500ms to 30s backoff. Backoff
+   resets after 20s of healthy service. A new `Snapshot` replaces the entire
+   mirror, including when it is empty. The dashboard consumes the reconnect
+   epoch for auto-reattach (§7) only after reading that snapshot.
 
    Connection loss is determined by the protocol stream. An SSH mux client can
    exit successfully while the shared ControlMaster continues forwarding;
@@ -755,6 +756,21 @@ master another host entry may have replaced. A wake event also interrupts retry
 backoff and resets it to 500ms. Later failures resume exponential backoff.
 The dashboard shows delayed recovery progress and removes it silently on
 success. Direct local sockets ignore these network events.
+
+While the probe or reconnect runs, the dashboard marks cached rows with
+`↻` and holds session commands in memory before starting workers or hiding
+rows. A successful probe keeps the existing subscription current. After link
+loss the replacement subscription must deliver its snapshot first. Miao and
+Tower snapshots on a mixed host advance independently.
+
+The dashboard rechecks the original backend, session key, reservation and
+session details before dispatch. Window operations resolve the current
+binding, and an attach that would displace another client needs confirmation.
+The queue holds up to 64 commands. Repeated requests for the same operation
+coalesce, and a second flag toggle cancels the first. Retiring a backend or
+exiting the dashboard discards its waiting commands. This queue only holds
+commands that have yet to start. It never retries a mutation with an unknown
+outcome.
 
 Key decoupling: **the daemon and the tunnel have independent lifetimes.** A
 dashboard disconnect/reconnect may replace the SSH master as described above;
@@ -1116,8 +1132,7 @@ through the identical path.
   below, and focus-less for the same reason. Held rows are skipped, never
   stolen: a steal takes someone else's terminal away, so it stays a per-session
   decision behind its own confirm.
-- **AUTO-REATTACH**: on a host's `Disconnected → Connected` edge (tracked by
-  the backend's reconnect epoch), every remembered `(host, pool_session)`
+- **AUTO-REATTACH**: after the new subscription snapshot, every remembered `(host, pool_session)`
   without a live window gets its attach window respawned into the current
   layout — without stealing the cursor, since a reconnect restoring five
   windows must not fight the user for focus. A laptop-sleep or broken-pipe
@@ -1158,7 +1173,7 @@ through the identical path.
   all — or a `Failed` cleanup reply withdraws it immediately rather than waiting
   the lapse out. A successful kill reply is not enough: the dashboard waits up
   to five more seconds for the session to disappear from the host's unfiltered
-  snapshot. An optimistic hide or a cleared mirror during disconnect does not
+  snapshot. An optimistic hide or a stale mirror during disconnect does not
   count. If removal cannot be confirmed, the row returns with an error; this
   also catches older daemons that acknowledge a signal an agent survives.
   The terminal window is closed only after confirmed removal. Resume checks
@@ -1523,13 +1538,10 @@ decides what they mean**.
   to report. Its job is to separate "no sessions there" from "not asked yet" —
   worst at startup, where an empty list looks like an answer — so it names the
   host while there is one to name and counts them when there are more (a list
-  would outgrow the Name column). The wait it covers ends at the first
-  `Snapshot`, **not** at `Connected`: that state is stored the moment the socket
-  answers, a round trip before the handshake and subscribe actually fetch the
-  sessions (`Backend::awaiting_sessions`). A `Failed` or `Disconnected` host is
-  not loading — it has stopped, not started, and the header tally and panel are
-  where that is said. Per host throughout: a box that has answered shows its
-  rows while its neighbours are still dialing.
+  would outgrow the Name column). The wait ends at the first `Snapshot`.
+  `Connected` indicates a completed handshake and subscription request
+  (`Backend::awaiting_sessions`). Hosts with cached rows show the reconnect
+  indicator instead. The header tally and hosts panel show failures.
 - **Host icon**: a compact **emoji**. Per-host icons are configured in the panel
   exactly like the workdir marks, with a deterministic FNV-derived fallback so a
   host always has one. An icon rather than a name because it is a glance-level

@@ -984,6 +984,18 @@ impl App {
 
         let title = {
             let mut spans = vec![Span::styled(" Sessions", Style::default().bold())];
+            if self.sessions.iter().any(|s| self.session_reconnecting(s)) {
+                spans.push(Span::styled(
+                    " · ↻ reconnecting",
+                    Style::default().fg(ui.attention_fg),
+                ));
+            }
+            if !self.deferred.is_empty() {
+                spans.push(Span::styled(
+                    format!(" · {} queued", self.deferred.len()),
+                    Style::default().fg(ui.attention_fg),
+                ));
+            }
             if pending_count > 0 {
                 spans.push(Span::styled(
                     format!(" · {pending_count} starting"),
@@ -1114,6 +1126,20 @@ impl App {
                         ));
                     }
                     let status_cell = Cell::from(Line::from(status_spans));
+                    let name = if self.session_reconnecting(s) {
+                        Line::from(vec![
+                            Span::styled(
+                                "↻ ",
+                                Style::default()
+                                    .bold()
+                                    .fg(ui.attention_fg)
+                                    .remove_modifier(Modifier::DIM),
+                            ),
+                            Span::raw(name),
+                        ])
+                    } else {
+                        Line::from(name)
+                    };
                     let name_cell = if search_active {
                         // Cancel the row-level DIM so the name column stays bright.
                         Cell::from(name).style(Style::default().remove_modifier(Modifier::DIM))

@@ -131,6 +131,7 @@ pub(crate) struct TowerLink {
     pub(super) presumed_dead: Arc<Mutex<HashMap<SessionKey, Instant>>>,
     /// The event stream has delivered its first snapshot and is still up.
     mirrored: AtomicBool,
+    snapshot_epoch: AtomicU64,
     dirty: Arc<AtomicBool>,
     log: Arc<ConnLog>,
     task: OnceLock<tokio::task::AbortHandle>,
@@ -164,6 +165,7 @@ pub(crate) struct TowerLink {
 /// may repeat that count while an attach or detach report is in flight.
 struct TowerRow {
     state: LauncherState,
+    reservation: super::Reservation,
     attach_count: u32,
     revision: u64,
     /// Changes on removal, an ended record, or a fresh subscription snapshot.
@@ -299,6 +301,7 @@ impl TowerLink {
             rows: Mutex::default(),
             presumed_dead: Arc::default(),
             mirrored: AtomicBool::new(false),
+            snapshot_epoch: AtomicU64::new(0),
             dirty,
             log,
             task: OnceLock::new(),
@@ -390,6 +393,7 @@ impl TowerLink {
         }
         self.forget();
         self.lost();
+        self.rows.lock().unwrap().clear();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let link = self.clone();
             runtime.spawn(async move {
@@ -415,7 +419,18 @@ impl TowerLink {
     }
 
     pub(crate) fn reported(&self) -> bool {
-        self.mirrored.load(Ordering::Relaxed)
+        self.mirrored.load(Ordering::Acquire)
+    }
+
+    pub(super) fn snapshot_epoch(&self) -> Option<u64> {
+        self.reported()
+            .then(|| self.snapshot_epoch.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn reservation(&self, key: &SessionKey, token: &str) -> Option<super::Reservation> {
+        let rows = self.rows.lock().unwrap();
+        let row = rows.get(token)?;
+        (row.state.key() == *key).then_some(row.reservation)
     }
 
     pub(super) fn binding_presence(&self, token: &str) -> super::BindingPresence {
@@ -430,17 +445,14 @@ impl TowerLink {
     }
 
     pub(super) fn confirmed_open(&self, id: &str) -> Option<super::PublishedOpen> {
+        let rows = self.rows.lock().unwrap();
         if !self.reported() {
             return None;
         }
-        self.rows
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|row| super::PublishedOpen {
-                key: row.state.key(),
-                tower_lifetime: Some(row.lifetime),
-            })
+        rows.get(id).map(|row| super::PublishedOpen {
+            key: row.state.key(),
+            tower_lifetime: Some(row.lifetime),
+        })
     }
 
     /// The Tower id of the session `key` names.
@@ -470,7 +482,8 @@ impl TowerLink {
 
     /// Whether `name`, a row's pool session, is one of this Tower's.
     pub(crate) fn owns(&self, name: &str) -> bool {
-        self.rows.lock().unwrap().contains_key(name)
+        let rows = self.rows.lock().unwrap();
+        self.reported() && rows.contains_key(name)
     }
 
     /// The argv for a window attached to session `id`.
@@ -1293,7 +1306,11 @@ impl TowerLink {
                 self.presumed_dead.lock().unwrap().retain(|key, _| {
                     !is_tower_key(key) || rows.values().any(|row| row.state.key() == *key)
                 });
-                self.mirrored.store(true, Ordering::Relaxed);
+                // A full refresh on a live stream isn't a reconnect.
+                if !self.reported() {
+                    self.snapshot_epoch.fetch_add(1, Ordering::Relaxed);
+                    self.mirrored.store(true, Ordering::Release);
+                }
             }
             Event::Removed(id) => {
                 rows.remove(&id);
@@ -1346,6 +1363,10 @@ impl TowerLink {
         }
         let (id, attach_count, revision) =
             (record.id.clone(), record.attach_count, record.revision);
+        let reservation = super::Reservation::Tower {
+            generation: record.generation,
+            registered_at: record.registered_at,
+        };
         // The record's paths are already relative to the host's home.
         let mut row = crate::tower::row(record, "", since);
         row.launcher_pid = launcher_key(&id);
@@ -1356,6 +1377,7 @@ impl TowerLink {
             id,
             TowerRow {
                 state: row,
+                reservation,
                 attach_count,
                 revision,
                 lifetime: lifetime
@@ -1365,10 +1387,10 @@ impl TowerLink {
     }
 
     fn lost(&self) {
-        let mut rows = self.rows.lock().unwrap();
-        let was = self.mirrored.swap(false, Ordering::Relaxed);
-        if was || !rows.is_empty() {
-            rows.clear();
+        // Keep the display rows. Only a new snapshot can establish presence
+        // or absence after losing the subscription.
+        let _rows = self.rows.lock().unwrap();
+        if self.mirrored.swap(false, Ordering::Release) {
             self.dirty.store(true, Ordering::Relaxed);
         }
     }
@@ -1658,6 +1680,7 @@ async fn follow(link: std::sync::Weak<TowerLink>) {
         if enabled {
             this.log.info("following Tower sessions on its socket");
         }
+        let previous_epoch = this.snapshot_epoch.load(Ordering::Relaxed);
         let outcome = match enabled {
             true => match this.ready().await {
                 Ok(_) => follow_once(&this).await,
@@ -1667,23 +1690,21 @@ async fn follow(link: std::sync::Weak<TowerLink>) {
         };
         // The daemon may be gone with the stream; look again before reuse.
         this.forget();
-        let was_up = this.reported();
+        let was_up = this.snapshot_epoch.load(Ordering::Relaxed) != previous_epoch;
         if enabled || was_up {
             match outcome {
                 Ok(()) => this.log.error("the Tower event stream ended"),
                 Err(reason) => this.log.error(format!("Tower: {reason}")),
             }
         }
-        this.lost();
+        // The dormant interval is for hosts without Tower. A reported
+        // session can still have a command waiting after several failed dials.
+        let retry = enabled || was_up || !this.rows.lock().unwrap().is_empty();
         drop(this);
         if started.elapsed() >= HEALTHY {
             backoff = RETRY_INITIAL;
         }
-        let wait = if enabled || was_up {
-            backoff
-        } else {
-            RETRY_DORMANT
-        };
+        let wait = if retry { backoff } else { RETRY_DORMANT };
         tokio::time::sleep(wait).await;
         backoff = (backoff * 2).min(RETRY_MAX);
     }
@@ -1742,6 +1763,7 @@ async fn follow_host(link: Arc<TowerLink>, shared: super::ConnectionShared) {
                 },
             )
             .await;
+            link.lost();
             drop(connection);
             link.release(generation).await;
             match outcome {
@@ -1758,7 +1780,6 @@ async fn follow_host(link: Arc<TowerLink>, shared: super::ConnectionShared) {
         }
         .await;
         link.forget();
-        link.lost();
         *shared.latency.lock().unwrap() = None;
         shared.vitals.invalidate();
         let reason = result
@@ -1791,6 +1812,7 @@ async fn follow_host(link: Arc<TowerLink>, shared: super::ConnectionShared) {
 async fn follow_once(link: &TowerLink) -> Result<(), String> {
     let (generation, connection) = link.connection().await.map_err(|failure| failure.message)?;
     let result = follow_events(link, &connection, || {}).await;
+    link.lost();
     drop(connection);
     link.release(generation).await;
     result
@@ -2802,7 +2824,7 @@ esac
     }
 
     #[tokio::test]
-    async fn follower_clears_rows_and_reloads_after_disconnect() {
+    async fn follower_keeps_display_rows_until_the_replacement_snapshot() {
         let tower = MockTower::start(vec![record("ag-1", "idle", "owned")], vec![], &[]);
         let link = tower.link();
         link.start();
@@ -2816,11 +2838,43 @@ esac
         })
         .await;
         assert!(!link.reported());
-        assert!(link.rows().is_empty());
+        assert_eq!(link.rows().len(), 1);
+        assert!(!link.owns("ag-1"));
+        assert!(link.confirmed_open("ag-1").is_none());
+        assert_eq!(
+            link.binding_presence("ag-1"),
+            super::super::BindingPresence::Unknown
+        );
         drop(hold);
         until("replacement snapshot", || link.owns("ag-1")).await;
         assert_eq!(tower.calls("hello"), 2);
         link.stop();
+    }
+
+    #[test]
+    fn tower_reconnect_distinguishes_a_resumed_worker_from_a_refreshed_row() {
+        let tower = link();
+        let refresh = |generation: u64| {
+            let mut row = record("ag-1", "idle", "owned");
+            row["generation"] = generation.into();
+            tower.apply(
+                Event::Snapshot(vec![serde_json::from_value(row).unwrap()]),
+                &mut HashMap::new(),
+            );
+        };
+        refresh(1);
+        let key = tower.rows()[0].key();
+        let original = tower.reservation(&key, "ag-1").unwrap();
+        refresh(1);
+        assert_eq!(tower.snapshot_epoch(), Some(1));
+        tower.lost();
+        assert_eq!(tower.snapshot_epoch(), None);
+        refresh(1);
+        assert_eq!(tower.snapshot_epoch(), Some(2));
+        assert_eq!(tower.reservation(&key, "ag-1"), Some(original));
+        tower.lost();
+        refresh(2);
+        assert_ne!(tower.reservation(&key, "ag-1").unwrap(), original);
     }
 
     #[test]
@@ -2888,7 +2942,7 @@ esac
         app.mark_dirty(Cursor::Top);
         let key = app.selected_key().unwrap();
         app.update_flags(key, Cursor::HoldIndex, |flags| flags.follow_up = true);
-        app.toggle_session_flag(SessionFlag::FollowUp);
+        app.toggle_session_flag(app.selected_key().unwrap(), SessionFlag::FollowUp);
 
         until("dashboard attention acknowledgement", || {
             !legacy_requests.is_empty() || tower.calls("session.attention.clear") > 0
@@ -2932,13 +2986,10 @@ esac
         let link = tower.link();
         let mut served = record("ag-1", "idle", "owned");
         served["needs_attention"] = false.into();
-        let push = |record: &serde_json::Value| {
-            link.apply(
-                Event::Record(Box::new(serde_json::from_value(record.clone()).unwrap())),
-                &mut HashMap::new(),
-            );
-        };
-        push(&served);
+        link.apply(
+            Event::Snapshot(vec![serde_json::from_value(served.clone()).unwrap()]),
+            &mut HashMap::new(),
+        );
 
         let (mut remote, _, legacy_requests) = RemoteBackend::build(
             &Transport::LocalSocket(Default::default()),
@@ -2954,7 +3005,7 @@ esac
         let key = app.selected_key().unwrap();
         assert!(!app.flags_of(&key).follow_up);
 
-        app.toggle_session_flag(SessionFlag::FollowUp);
+        app.toggle_session_flag(app.selected_key().unwrap(), SessionFlag::FollowUp);
         settle(&mut app, "dashboard follow-up mark").await;
         assert!(legacy_requests.is_empty());
         assert_eq!(tower.calls("session.attention.raise"), 1);
@@ -2971,11 +3022,14 @@ esac
 
         served["needs_attention"] = true.into();
         served["revision"] = 2.into();
-        push(&served);
+        link.apply(
+            Event::Record(Box::new(serde_json::from_value(served).unwrap())),
+            &mut HashMap::new(),
+        );
         app.reload_sessions();
         assert!(app.flags_of(&key).follow_up, "Tower's push keeps the mark");
 
-        app.toggle_session_flag(SessionFlag::FollowUp);
+        app.toggle_session_flag(app.selected_key().unwrap(), SessionFlag::FollowUp);
         settle(&mut app, "dashboard follow-up clear").await;
         assert_eq!(tower.calls("session.attention.clear"), 1);
         assert_eq!(tower.calls("session.attention.raise"), 1);
