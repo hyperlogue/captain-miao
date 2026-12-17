@@ -630,6 +630,17 @@ fn preselection_only_uses_visible_supported_choices_on_the_original_target() {
 }
 
 #[test]
+fn switching_hosts_silently_resets_model_and_effort() {
+    let mut d = focused_claude("claude-opus-5-5", "high");
+    d.app.use_inventory(AgentKind::Claude, claude_catalog());
+    assert_eq!(d.app.launcher.options.effort.as_deref(), Some("high"));
+
+    d.press_ctrl(KeyCode::Char('h'));
+    assert_eq!(d.app.launcher.options, Default::default());
+    assert!(d.app.picker.as_ref().unwrap().picker.error.is_none());
+}
+
+#[test]
 fn quick_enter_waits_for_the_catalog_and_further_input_cancels_it() {
     let mut d = focused_claude("claude-fable-5-2", "high");
     d.app.launcher.loading = true;

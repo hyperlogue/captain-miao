@@ -358,18 +358,14 @@ impl App {
         self.launcher.initial = initial.filter(|o| o.model.is_some() || o.effort.is_some());
         self.launcher.pending_directory = None;
         self.workdir_generation = self.workdir_generation.wrapping_add(1);
-        let Some(active) = &mut self.picker else {
+        let Some(active) = &self.picker else {
             return;
         };
         let PickerKind::Workdir { agent, host, .. } = &active.kind else {
             return;
         };
         let (agent, host) = (*agent, host.clone());
-        if std::mem::take(&mut self.launcher.options) != Overrides::default() {
-            active
-                .picker
-                .set_error("Model and effort reset for the new target");
-        }
+        self.launcher.options = Overrides::default();
         self.launcher.inventory = None;
         self.launcher.loading = false;
         self.launcher.catalog = Catalog::default();
