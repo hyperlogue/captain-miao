@@ -1126,20 +1126,6 @@ impl App {
                         ));
                     }
                     let status_cell = Cell::from(Line::from(status_spans));
-                    let name = if self.session_reconnecting(s) {
-                        Line::from(vec![
-                            Span::styled(
-                                "↻ ",
-                                Style::default()
-                                    .bold()
-                                    .fg(ui.attention_fg)
-                                    .remove_modifier(Modifier::DIM),
-                            ),
-                            Span::raw(name),
-                        ])
-                    } else {
-                        Line::from(name)
-                    };
                     let name_cell = if search_active {
                         // Cancel the row-level DIM so the name column stays bright.
                         Cell::from(name).style(Style::default().remove_modifier(Modifier::DIM))

@@ -757,11 +757,12 @@ backoff and resets it to 500ms. Later failures resume exponential backoff.
 The dashboard shows delayed recovery progress and removes it silently on
 success. Direct local sockets ignore these network events.
 
-While the probe or reconnect runs, the dashboard marks cached rows with
-`↻` and holds session commands in memory before starting workers or hiding
-rows. A successful probe keeps the existing subscription current. After link
-loss the replacement subscription must deliver its snapshot first. Miao and
-Tower snapshots on a mixed host advance independently.
+While the probe or reconnect runs, the dashboard shows `↻ reconnecting` once
+in the Sessions title and holds commands for cached rows in memory before
+starting workers or hiding rows. A successful probe keeps the existing
+subscription current. After link loss the replacement subscription must
+deliver its snapshot first. Miao and Tower snapshots on a mixed host advance
+independently.
 
 The dashboard rechecks the original backend, session key, reservation and
 session details before dispatch. Window operations resolve the current

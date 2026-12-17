@@ -237,9 +237,9 @@ conversations still managed on the selected host.
 
 Press `Space h` to add an SSH host and configure `miao-server`.
 Remote sessions continue running when your network drops or your computer sleeps.
-During automatic reconnection, the dashboard keeps the last known status and
-marks affected rows with `↻`. The Sessions title shows how many commands are
-queued. You can keep working on other hosts while the list refreshes.
+During automatic reconnection, each session keeps its last known status.
+The Sessions title shows `↻ reconnecting` and the number of queued commands.
+You can keep working on other hosts while the list refreshes.
 
 Queued commands run against their original sessions after the server confirms
 the current list. If a session has ended or been replaced, the dashboard skips

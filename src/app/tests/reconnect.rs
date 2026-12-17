@@ -38,20 +38,32 @@ fn dispatch(d: &mut TestDashboard) -> Option<Action> {
 }
 
 #[test]
+fn reconnect_icon_appears_once_in_the_sessions_title() {
+    let _guard = bindings_file_guard();
+    let (mut d, remote, peer) = dashboard();
+    peer.snapshot(vec![pool_row(1), pool_row(2)]);
+    d.app.reload_sessions();
+    remote.simulate_link_for_tests(ConnState::Disconnected, false);
+    d.app.reload_sessions();
+    for width in [130, 55] {
+        d.terminal.backend_mut().resize(width, 20);
+        let rendered = d.render();
+        assert!(rendered.contains("Sessions · ↻ reconnecting"), "{rendered}");
+        assert_eq!(rendered.matches('↻').count(), 1, "{rendered}");
+        assert!(
+            rendered.contains("project-1") && rendered.contains("project-2"),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
 fn cached_row_and_selection_survive_until_the_snapshot_and_close_targets_only_that_row() {
     let _guard = bindings_file_guard();
     let (mut d, remote, peer) = dashboard();
     let key = d.app.selected_key().unwrap();
     remote.simulate_link_for_tests(ConnState::Disconnected, false);
     d.app.reload_sessions();
-    for width in [130, 55] {
-        d.terminal.backend_mut().resize(width, 20);
-        let rendered = d.render();
-        assert!(
-            rendered.contains("↻ reconnecting") && rendered.contains("↻ project-1"),
-            "{rendered}"
-        );
-    }
     assert_eq!(d.app.selected_key().as_ref(), Some(&key));
     assert!(d.press(KeyCode::Char('X')).is_none());
     assert!(d.press(KeyCode::Char('X')).is_none());
