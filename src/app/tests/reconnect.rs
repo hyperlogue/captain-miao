@@ -67,7 +67,7 @@ fn cached_row_and_selection_survive_until_the_snapshot_and_close_targets_only_th
     assert_eq!(d.app.selected_key().as_ref(), Some(&key));
     assert!(d.press(KeyCode::Char('X')).is_none());
     assert!(d.press(KeyCode::Char('X')).is_none());
-    assert!(d.render().contains("1 queued"));
+    assert!(d.render().contains("1 action queued"));
     for state in [
         ConnState::Failed("no network".into()),
         ConnState::Connecting,

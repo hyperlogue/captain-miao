@@ -991,8 +991,10 @@ impl App {
                 ));
             }
             if !self.deferred.is_empty() {
+                let count = self.deferred.len();
+                let noun = if count == 1 { "action" } else { "actions" };
                 spans.push(Span::styled(
-                    format!(" · {} queued", self.deferred.len()),
+                    format!(" · {count} {noun} queued"),
                     Style::default().fg(ui.attention_fg),
                 ));
             }
