@@ -1143,7 +1143,7 @@ through the identical path.
   connect, not a reconnect).
   A laptop can sleep again between the sweep and the new window's first request.
   The clipboard-sharing Tower client (`backend/tower_clipboard.rs`) then waits
-  up to 60 seconds of awake time for the forwarded socket. Its window stays
+  up to 30 seconds of awake time for the forwarded socket. Its window stays
   bound, so the next sweep skips it. A link lost within `ATTACH_STARTUP_GRACE`
   of starting the terminal client is retried in place too, because the wrapper
   would otherwise hold the window as a refused attach.

@@ -85,7 +85,7 @@ pub(crate) async fn read(grant: &Path) -> Result<()> {
 
 /// How long an attach window waits for the dashboard to restore its link.
 /// Tokio's clock stops while macOS sleeps, so this counts time awake.
-const RECONNECT_WAIT: Duration = Duration::from_secs(60);
+const RECONNECT_WAIT: Duration = Duration::from_secs(30);
 const RECONNECT_POLL: Duration = Duration::from_millis(500);
 /// Bounds each request made while setting up an attachment.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);

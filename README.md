@@ -336,7 +336,7 @@ Shell work tabs and configured port forwards reuse the same SSH connection.
 Enable clipboard sharing on the host to paste local images into an attached
 Tower terminal on a daemon that advertises image clipboard support.
 With clipboard sharing on, a session tab that opens while the connection is
-down waits up to a minute for the host to reconnect.
+down waits up to 30 seconds for the host to reconnect.
 Existing sessions in the host’s built-in pool keep running. Switch the host
 back to the built-in launcher to see and manage them again.
 
