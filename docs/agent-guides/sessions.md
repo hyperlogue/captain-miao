@@ -118,6 +118,9 @@ owns the local side and the record-to-row mapping both sides use;
   `tower-cli attach` over SSH. With clipboard sharing enabled on a capable
   daemon, the local terminal client uses a forwarded pool socket and a
   per-attachment clipboard grant. Retiring the host revokes the local relay.
+  That client waits in its window when the forwarded socket is down, which keeps
+  the binding and stops the reconnect sweep from opening a second window. Only
+  `LinkDown` errors wait; Tower's refusals must still end the attach at once.
 - The socket path comes from the daemon's `daemon status` report (`socket`),
   or, for a daemon that predates it and for hosts where Tower is disabled,
   from the probe: the login shell's `TOWER_SOCKET`, else

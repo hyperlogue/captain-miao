@@ -186,3 +186,239 @@ async fn tower_clipboard_reader_serves_only_the_requested_image_from_its_grant()
     );
     assert_eq!(out.stdout, b"image");
 }
+
+/// A host's Tower daemon and terminal pool, as an attach window meets them.
+struct Host {
+    dir: tempfile::TempDir,
+}
+
+impl Host {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        // Stands in for the shared SSH connection: a `-L local:remote` forward
+        // is a link to the remote socket, and control requests do nothing.
+        let ssh = dir.path().join("ssh");
+        write(
+            &ssh,
+            "#!/bin/sh\nspec=\nwhile [ $# -gt 0 ]; do\n  case $1 in\n    -O) exit 0;;\n    \
+             -L) spec=$2; shift;;\n  esac\n  shift\ndone\n\
+             ln -s \"${spec#*:}\" \"${spec%%:*}\"\nexec sleep 60\n",
+        );
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self { dir }
+    }
+
+    fn socket(&self) -> std::path::PathBuf {
+        self.dir.path().join("tower.sock")
+    }
+
+    fn pool(&self) -> std::path::PathBuf {
+        self.dir.path().join("pool.sock")
+    }
+
+    fn attach(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_miao"));
+        let path = std::env::var("PATH").unwrap();
+        command
+            .args(["clipboard", "tower-attach"])
+            .arg(self.socket())
+            .arg(self.dir.path().join("grant.sock"))
+            .args(["session-1", "box"])
+            .env("PATH", format!("{}:{path}", self.dir.path().display()))
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Answer Tower requests until dropped. `info` answers `session.attach_info`.
+    fn serve(&self, info: serde_json::Value) -> tokio::task::JoinSet<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(self.socket()).unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let info = info.clone();
+                clients.spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut reply = match request["method"].as_str().unwrap() {
+                        "clipboard.offer" => serde_json::json!({
+                            "result": {"client_id": "client-1", "client_token": "token-1"},
+                        }),
+                        "session.attach_info" => info,
+                        other => panic!("unexpected request {other}"),
+                    };
+                    reply["jsonrpc"] = "2.0".into();
+                    reply["id"] = request["id"].clone();
+                    let reply = format!("{reply}\n");
+                    stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                    // An offer lasts as long as its connection.
+                    let _ = stream.read_to_end(&mut Vec::new()).await;
+                });
+            }
+        });
+        tasks
+    }
+}
+
+/// Collect `output` until it contains `wanted`, returning what came with it.
+async fn await_output(
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+    seen: &mut String,
+    wanted: &str,
+) {
+    use tokio::io::AsyncReadExt;
+    let reading = async {
+        let mut buf = [0; 4096];
+        while !seen.contains(wanted) {
+            let n = output.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "output ended before {wanted:?}: {seen:?}");
+            seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    };
+    let finished = tokio::time::timeout(WATCHDOG, reading).await.is_ok();
+    assert!(finished, "timed out awaiting {wanted:?}: {seen:?}");
+}
+
+async fn await_exit(child: &mut tokio::process::Child, phase: &str) -> std::process::ExitStatus {
+    tokio::time::timeout(WATCHDOG, child.wait())
+        .await
+        .unwrap_or_else(|_| panic!("timed out awaiting {phase}"))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_attach_waits_for_its_link_but_not_after_a_refusal() {
+    let host = Host::new();
+    let mut child = host.attach().stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut seen = String::new();
+    await_output(&mut stderr, &mut seen, "Waiting for box to reconnect").await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "a missing link keeps the window: {seen}"
+    );
+    assert!(
+        !seen.contains("Clipboard"),
+        "a lost link is not a clipboard failure: {seen}"
+    );
+
+    let _tower = host.serve(serde_json::json!({
+        "error": {"code": -32000, "message": "No such session", "data": {"code": "not_found"}},
+    }));
+    await_output(&mut stderr, &mut seen, "No such session").await;
+    assert_eq!(await_exit(&mut child, "the refusal").await.code(), Some(1));
+}
+
+#[tokio::test]
+async fn a_waiting_attach_stops_when_its_window_closes() {
+    let host = Host::new();
+    let mut child = host.attach().stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    await_output(&mut stderr, &mut String::new(), "Waiting for box").await;
+    // SAFETY: signals the child this test spawned and has yet to reap, as the
+    // attach wrapper does.
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+    assert!(await_exit(&mut child, "the stop").await.success());
+}
+
+#[tokio::test]
+async fn an_attach_whose_link_drops_during_setup_attaches_in_the_same_window() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    async fn receive(stream: &mut UnixStream) -> serde_json::Value {
+        let length = stream.read_u32().await.unwrap() as usize;
+        let mut frame = vec![0; length];
+        stream.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame[0], 0, "expected a control frame");
+        serde_json::from_slice(&frame[1..]).unwrap()
+    }
+    async fn send(stream: &mut UnixStream, kind: u8, body: &[u8]) {
+        stream.write_u32(body.len() as u32 + 1).await.unwrap();
+        stream.write_u8(kind).await.unwrap();
+        stream.write_all(body).await.unwrap();
+    }
+    async fn control(stream: &mut UnixStream, body: serde_json::Value) {
+        send(stream, 0, body.to_string().as_bytes()).await;
+    }
+
+    let host = Host::new();
+    let _tower = host.serve(serde_json::json!({"result": {
+        "pool_socket": host.pool(),
+        "pool_session": "pool-1",
+        "clipboard": {"client_id": "client-1", "ticket": "ticket-1"},
+    }}));
+    let pool = tokio::net::UnixListener::bind(host.pool()).unwrap();
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two descriptors, owned from here on. macOS
+    // declares the optional arguments mutable.
+    let (master, slave) = unsafe {
+        let null = std::ptr::null_mut();
+        let size = std::ptr::null_mut();
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null, std::ptr::null_mut(), size),
+            0
+        );
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let mut command = host.attach();
+    command
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave.try_clone().unwrap());
+    // SAFETY: both calls are async-signal-safe and use the child's own stdin.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let mut screen = tokio::fs::File::from_std(std::fs::File::from(master));
+    let mut seen = String::new();
+
+    let accept = async || {
+        let accepted = tokio::time::timeout(WATCHDOG, pool.accept()).await;
+        let (mut stream, _) = accepted
+            .expect("timed out awaiting the pool client")
+            .unwrap();
+        let hello = receive(&mut stream).await;
+        assert_eq!(hello["type"], "hello");
+        (stream, hello["version"].clone())
+    };
+    // The link goes away once the client has greeted the pool.
+    drop(accept().await);
+    await_output(&mut screen, &mut seen, "Waiting for box to reconnect").await;
+
+    let (mut client, version) = accept().await;
+    let capabilities = ["clipboard.images.v1"];
+    let hello = serde_json::json!({
+        "type": "hello", "version": version, "capabilities": capabilities,
+    });
+    control(&mut client, hello).await;
+    let attach = receive(&mut client).await;
+    assert_eq!(
+        (&attach["type"], &attach["name"]),
+        (&"attach".into(), &"pool-1".into())
+    );
+    assert_eq!(attach["clipboard"]["ticket"], "ticket-1");
+    let size = &attach["size"];
+    let attached = serde_json::json!({"type": "attached", "client_id": 1, "size": size});
+    control(&mut client, attached).await;
+    send(&mut client, 1, b"agent screen").await;
+    await_output(&mut screen, &mut seen, "agent screen").await;
+    let exited = serde_json::json!({"type": "exited", "name": "pool-1", "code": 0});
+    control(&mut client, exited).await;
+    let status = await_exit(&mut child, "the end of the session").await;
+    assert!(status.success(), "{status}: {seen}");
+    drop(slave);
+}
