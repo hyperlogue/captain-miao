@@ -17,7 +17,7 @@ use std::{
     io::{Read, Write},
     net,
     ops::Add,
-    os::unix::net::UnixStream,
+    os::{fd::AsFd, unix::net::UnixStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -47,7 +47,9 @@ use crate::{
     },
     protocol,
     protocol::ChunkExt as _,
-    session_restore, test_hooks,
+    session_restore,
+    session_restore::SessionSpool,
+    test_hooks,
     tty::TtySizeExt as _,
 };
 
@@ -73,6 +75,10 @@ const PTY_INPUT_POLL_MS: u16 = 50;
 // How long to wait before giving up while trying to talk to the
 // shell->client thread.
 const SHELL_TO_CLIENT_CTL_TIMEOUT: time::Duration = time::Duration::from_millis(300);
+
+// How long to wait for a terminal to respond to a single round of attach
+// probes before timing out the round and proceeding with the restore.
+const ATTACH_PROBE_TIMEOUT: time::Duration = time::Duration::from_millis(500);
 
 /// Lifecycle state tracking when sessions were last connected/disconnected and
 /// by whom. The fields update in lockstep, so they live behind a single private
@@ -188,7 +194,7 @@ pub struct SessionInner {
 
 /// A notification that a new client has connected, sent to the
 /// shell->client thread.
-pub struct ClientConnection {
+pub(crate) struct ClientConn {
     /// All output data should be written to this sink rather than
     /// directly to the unix stream.
     sink: io::BufWriter<UnixStream>,
@@ -196,12 +202,41 @@ pub struct ClientConnection {
     size: TtySize,
     /// The raw unix socket stream. The shell->client thread should
     /// never write to this directly, just use it for control
-    /// operations like shutdown.
+    /// operations like shutdown and reading data during attach.
     stream: UnixStream,
+    /// Signaled once the shell->client thread has finished any iterative attach
+    /// handshake so the client->shell thread can start reading from the shared
+    /// stream without racing for probe replies.
+    attach_ready: Option<crossbeam_channel::Sender<InputScanStrategy>>,
+}
+
+pub(crate) enum InputScanStrategy {
+    // A legacy input scanning strategy for the vt100 session restore
+    // engine. The client->shell thread should continue to use the
+    // in-tree keybinding engine to scan and strip escape codes.
+    Vt100,
+    // The client->shell thread should use the given scanner to
+    // resolve and strip keybindings before sending input to the
+    // pty.
+    Vterm(shpool_vterm::KeyScanner<keybindings::Action>),
+}
+
+impl ClientConn {
+    fn signal_attach_ready(&mut self, strategy: InputScanStrategy) {
+        if let Some(tx) = self.attach_ready.take() {
+            let _ = tx.send(strategy);
+        }
+    }
+}
+
+struct SessionRestoreAttacher {
+    attacher: shpool_vterm::Attacher,
+    /// When the current probe round should be treated as timed out.
+    deadline: time::Instant,
 }
 
 #[derive(Debug)]
-pub enum ClientConnectionStatus {
+pub(crate) enum ClientConnStatus {
     /// The new session replaced an existing session client.
     Replaced,
     /// The new session attached to a shell with no existing client.
@@ -249,15 +284,30 @@ fn shutdown_socket(
 }
 
 /// Messages to the shell->client thread to add or remove a client connection.
-pub enum ClientConnectionMsg {
+pub(crate) struct ClientConnMsg {
+    pub req: ClientConnReq,
+    pub reply: crossbeam_channel::Sender<ClientConnStatus>,
+}
+
+pub(crate) enum ClientConnReq {
     /// Accept a newly connected client
-    New(ClientConnection),
+    New(ClientConn),
     /// Disconnect the client and exit the shell->client loop since
     /// the client shell has exited with the given exit status.
     DisconnectExit(i32),
     /// Disconnect the client, but stay around and be ready for
     /// reconnects.
     Disconnect,
+}
+
+pub(crate) struct TtySizeChangeMsg {
+    pub req: TtySize,
+    pub reply: crossbeam_channel::Sender<()>,
+}
+
+pub(crate) struct HeartbeatMsg {
+    pub req: u64,
+    pub reply: crossbeam_channel::Sender<(u64, bool)>,
 }
 
 /// What the shell->client thread returns in response to a
@@ -272,32 +322,16 @@ pub struct SessionMetadata {
 /// each requester gets a fresh private channel.
 pub type MetadataRequest = crossbeam_channel::Sender<SessionMetadata>;
 
-/// Reply to a [`Session::fetch_metadata`] request.
-fn handle_fetch_metadata(spool: &dyn session_restore::SessionSpool, request: MetadataRequest) {
-    let metadata = SessionMetadata {
-        window_title: spool
-            .window_title()
-            .map(|window_title| String::from_utf8_lossy(window_title).into_owned()),
-    };
-    // Nobody needs the reply if the requester has stopped waiting.
-    let _ = request.send(metadata);
-}
-
 pub struct ShellToClientArgs {
     pub session_spool: Option<Box<dyn session_restore::SessionSpool + Send>>,
     pub conn_id: usize,
     pub tty_size: TtySize,
     pub scrollback_lines: usize,
-    pub client_connection: crossbeam_channel::Receiver<ClientConnectionMsg>,
-    pub client_connection_ack: crossbeam_channel::Sender<ClientConnectionStatus>,
-    pub tty_size_change: crossbeam_channel::Receiver<TtySize>,
-    pub tty_size_change_ack: crossbeam_channel::Sender<()>,
+    pub client_connection: crossbeam_channel::Receiver<ClientConnMsg>,
+    pub tty_size_change: crossbeam_channel::Receiver<TtySizeChangeMsg>,
     // Carries the request id that the ack must echo back.
-    pub heartbeat: crossbeam_channel::Receiver<u64>,
+    pub heartbeat: crossbeam_channel::Receiver<HeartbeatMsg>,
     pub maybe_switch: crossbeam_channel::Receiver<MaybeSwitch>,
-    // The request id of the heartbeat this ack answers, and a flag that is
-    // true if the client is still live, false if it has hung up on us.
-    pub heartbeat_ack: crossbeam_channel::Sender<(u64, bool)>,
     pub child_exit_notifier: Arc<ExitNotifier>,
     // The only sending end is the Session's fetch_metadata field, so this
     // closes when the Session is dropped.
@@ -358,7 +392,7 @@ impl SessionInner {
         let daily_messenger = Arc::clone(&self.daily_messenger);
         let mut needs_initial_motd_dump = self.needs_initial_motd_dump;
 
-        let pty_master = self.pty_master.is_parent()?;
+        let mut pty_master = self.pty_master.is_parent()?;
         // Master clones share the same descriptor. Set this once before either
         // relay starts, and leave it set across attachments. The output reader
         // below handles EAGAIN too; toggling flags per write would race it.
@@ -368,6 +402,7 @@ impl SessionInner {
         let watchable_master = pty_master.clone();
         let name = self.name.clone();
         let config = self.config.clone();
+        let bindings = self.keybindings();
         let closure = move || {
             let _s = span!(Level::INFO, "shell->client", s = name, cid = args.conn_id).entered();
 
@@ -386,15 +421,12 @@ impl SessionInner {
             // output actually changes the title.
             let mut published_window_title: Option<Vec<u8>> = None;
             let mut buf: Vec<u8> = vec![0; consts::BUF_SIZE];
-            let mut poll_fds = [poll::PollFd::new(
-                watchable_master.borrow_fd(),
-                PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
-            )];
+            let mut session_restore_attacher: Option<SessionRestoreAttacher> = None;
 
             // block until we get the first connection attached so that we don't
             // drop the initial prompt on the floor
             info!("waiting for initial client connection");
-            let mut client_conn: ClientConnectionMsg = loop {
+            let init_client_conn: ClientConnMsg = loop {
                 crossbeam_channel::select! {
                     recv(args.client_connection) -> client_conn => {
                         break client_conn.context("waiting for initial client connection")?;
@@ -402,210 +434,99 @@ impl SessionInner {
                     // The session is already in `shells`, so metadata requests
                     // can arrive before its first client.
                     recv(fetch_metadata) -> request => match request {
-                        Ok(request) => handle_fetch_metadata(&*output_spool, request),
+                        Ok(request) => Self::handle_fetch_metadata(request, &*output_spool),
                         Err(crossbeam_channel::RecvError) => fetch_metadata = crossbeam_channel::never(),
                     },
                 }
             };
-            args.client_connection_ack
-                .send(ClientConnectionStatus::New)
-                .context("sending initial client connection ack")?;
+            let mut client_conn = init_client_conn.req;
+            if let Err(e) = init_client_conn.reply.send(ClientConnStatus::New) {
+                warn!("sending initial client connection ack: {:?}", e);
+            }
             info!("got initial client connection");
+            // Prime the iterative attacher on initial attach for vterm-backed
+            // spools so terminal capabilities (e.g. kitty keyboard support) are
+            // probed on fresh sessions as well as reattaches. Leave non-vterm
+            // spools alone so they don't emit a restore buffer on fresh attach.
+            if output_spool.term_mut().is_some() {
+                Self::restore_term_contents(
+                    &bindings,
+                    output_spool.as_mut(),
+                    &mut client_conn,
+                    &mut session_restore_attacher,
+                    &mut pty_master,
+                )?;
+            } else if let ClientConnReq::New(conn) = &mut client_conn {
+                conn.signal_attach_ready(Self::build_scan_strategy(
+                    &bindings,
+                    output_spool.as_mut(),
+                )?);
+            }
 
-            let mut resize_cmd = if let ClientConnectionMsg::New(conn) = &client_conn {
+            let mut resize_cmd = if let ClientConnReq::New(conn) = &client_conn {
                 Some(ResizeCmd { size: conn.size.clone(), when: time::Instant::now() })
             } else {
                 None
             };
 
             loop {
-                let mut do_reattach = false;
+                let mut needs_restore = false;
                 crossbeam_channel::select! {
                     recv(args.client_connection) -> new_connection => {
                         match new_connection {
-                            Ok(ClientConnectionMsg::New(conn)) => {
-                                info!("got new connection (rows={}, cols={})", conn.size.rows, conn.size.cols);
-                                do_reattach = true;
-                                let ack = if let ClientConnectionMsg::New(mut old_conn) = client_conn {
-                                    Self::write_exit_chunk(&mut old_conn.sink, 0);
-                                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-                                    ClientConnectionStatus::Replaced
-                                } else {
-                                    ClientConnectionStatus::New
-                                };
-
-                                // Always instantly resize the spool, since we don't
-                                // need to inject a delay into that.
-                                output_spool.resize(conn.size.clone());
-
-                                // First resize the pty to be bigger than it needs to be,
-                                // we do this immediately so that the extra size
-                                // can "bake" for a little bit, which emacs seems
-                                // to require in order to pick up the jiggle.
-                                let oversize = TtySize {
-                                    rows: conn.size.rows + 1,
-                                    cols: conn.size.cols + 1,
-                                    xpixel: conn.size.xpixel,
-                                    ypixel: conn.size.ypixel,
-                                };
-                                oversize.set_fd(pty_master.raw_fd())?;
-
-                                // Prepare a resize command for pty to execute later.
-                                resize_cmd = Some(ResizeCmd {
-                                    size: conn.size.clone(),
-                                    when: time::Instant::now().add(REATTACH_RESIZE_DELAY),
-                                });
-                                client_conn = ClientConnectionMsg::New(conn);
-
-                                args.client_connection_ack.send(ack)
-                                    .context("sending client connection ack")?;
+                            Ok(c) => {
+                                let child_exited = matches!(c.req, ClientConnReq::DisconnectExit(_));
+                                Self::handle_client_conn(
+                                    c,
+                                    output_spool.as_mut(),
+                                    &mut client_conn,
+                                    &mut needs_restore,
+                                    &mut session_restore_attacher,
+                                    &mut pty_master,
+                                    &mut resize_cmd,
+                                )?;
+                                // The server joins this thread before it drops the pty. A
+                                // background process can hold the other end open, so a
+                                // hangup may not come until that process exits.
+                                if child_exited {
+                                    return Ok(());
+                                }
                             }
-                            Ok(ClientConnectionMsg::Disconnect) => {
-                                let ack = if let ClientConnectionMsg::New(mut old_conn) = client_conn {
-                                    info!("disconnect, shutting down client stream");
-                                    Self::write_exit_chunk(&mut old_conn.sink, 0);
-                                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-                                    ClientConnectionStatus::Detached
-                                } else {
-                                    info!("disconnect, no client stream to shut down");
-                                    ClientConnectionStatus::DetachNone
-                                };
-                                client_conn = ClientConnectionMsg::Disconnect;
-
-                                args.client_connection_ack.send(ack)
-                                    .context("sending client disconnect ack")?;
-                            }
-                            Ok(ClientConnectionMsg::DisconnectExit(exit_status)) => {
-                                let ack = if let ClientConnectionMsg::New(mut old_conn) = client_conn {
-                                    info!("disconnectexit({}), shutting down client stream",
-                                           exit_status);
-
-                                    // write an exit status frame so the attach process
-                                    // can exit with the same exit code as the child shell
-                                    Self::write_exit_chunk(&mut old_conn.sink, exit_status);
-                                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-
-                                    ClientConnectionStatus::Detached
-                                } else {
-                                    info!(
-                                        "disconnectexit({}), no client stream to shut down",
-                                          exit_status);
-                                    ClientConnectionStatus::DetachNone
-                                };
-                                args.client_connection_ack.send(ack)
-                                    .context("sending client disconnect exit ack")?;
-
-                                return Ok(());
-                            }
-
-                            // SessionInner getting dropped, so this thread should go away.
                             Err(crossbeam_channel::RecvError) => {
                                 info!("client conn: bailing due to RecvError");
                                 return Ok(())
                             },
-                        }
+                        };
                     }
-                    recv(args.tty_size_change) -> new_size => {
-                        match new_size {
-                            Ok(size) => {
-                                info!("resize size={:?}", size);
-                                output_spool.resize(size.clone());
-                                resize_cmd = Some(ResizeCmd {
-                                    size,
-                                    // No delay needed for ordinary resizes, just
-                                    // for reconnects.
-                                    when: time::Instant::now(),
-                                });
-                                args.tty_size_change_ack.send(())
-                                    .context("sending size change ack")?;
-                            }
+                    recv(args.tty_size_change) -> size => {
+                        match size {
+                            Ok(s) => Self::handle_resize(s, output_spool.as_mut(), &mut resize_cmd)?,
                             Err(err) => {
                                 warn!("size change: bailing due to: {:?}", err);
                                 return Ok(());
-                            }
-                        }
-                    }
-                    recv(args.heartbeat) -> request_id => {
-                        let client_present = if let ClientConnectionMsg::New(conn) = &mut client_conn {
-                            let chunk = Chunk { kind: ChunkKind::Heartbeat, buf: &[] };
-                            let write_result = if test_hooks::maybe_fail("heartbeat-write") {
-                                Err(io::Error::from_raw_os_error(libc::ECONNRESET))
-                            } else {
-                                chunk.write_to(&mut conn.sink).and_then(|_| conn.sink.flush())
-                            };
-                            match write_result {
-                                Ok(_) => {
-                                    trace!("wrote heartbeat");
-                                    true
-                                }
-                                Err(e) => {
-                                    info!("heartbeat write err, assuming hangup: {:?}", e);
-                                    // A failed client write must not terminate the
-                                    // session's long-lived output worker. Shut down
-                                    // every clone so client->shell also wakes up.
-                                    if let Err(err) = shutdown_socket(&conn.stream, net::Shutdown::Both) {
-                                        warn!("shutting down client after heartbeat error: {:?}", err);
-                                    }
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        };
-
-                        if !client_present {
-                            client_conn = ClientConnectionMsg::Disconnect;
-                        }
-
-                        test_hooks::emit("daemon-wrote-heartbeat");
-
-                        args.heartbeat_ack.send((request_id.unwrap_or(0), client_present))
-                            .context("sending heartbeat ack")?;
-                    }
-                    recv(args.maybe_switch) -> maybe_switch => {
-                        let maybe_switch = match maybe_switch {
-                            Ok(ms) => ms,
-                            Err(e) => {
-                                error!("error recving MaybeSwitch: {:?}", e);
-                                continue;
                             },
                         };
-
-                        let conn = if let ClientConnectionMsg::New(c) = &mut client_conn {
-                            c
-                        } else {
-                            info!("got MaybeSwitch, but no attached client, dropping");
-                            continue;
-                        };
-
-                        let mut encoded = Vec::new();
-                        if let Err(e) = protocol::encode_to(&maybe_switch, &mut encoded) {
-                            error!("error encoding MaybeSwitch: {:?}", e);
-                            continue;
-                        }
-
-                        let chunk = Chunk { kind: ChunkKind::MaybeSwitch, buf: &encoded[..] };
-                        let write_result = if test_hooks::maybe_fail("maybe-switch-write") {
-                            Err(io::Error::from_raw_os_error(libc::ECONNRESET))
-                        } else {
-                            chunk.write_to(&mut conn.sink).and_then(|_| conn.sink.flush())
-                        };
-                        match write_result {
-                            Ok(_) => {
-                                trace!("wrote MaybeSwitch");
+                    }
+                    recv(args.heartbeat) -> heartbeat => {
+                        match heartbeat {
+                            Ok(h) => Self::handle_heartbeat(h, &mut client_conn)?,
+                            Err(err) => {
+                                warn!("err recving heartbeat msg: {:?}", err);
+                                return Ok(());
                             }
+                        };
+                    }
+                    recv(args.maybe_switch) -> maybe_switch => {
+                        match maybe_switch {
+                            Ok(ms) => Self::handle_maybe_switch(ms, &mut client_conn)?,
                             Err(e) => {
-                                info!("MaybeSwitch write err, assuming hangup: {:?}", e);
-                                if let Err(err) = shutdown_socket(&conn.stream, net::Shutdown::Both) {
-                                    warn!("shutting down client after MaybeSwitch error: {:?}", err);
-                                }
-                                client_conn = ClientConnectionMsg::Disconnect;
-                            }
-                        }
+                                error!("error recving MaybeSwitch: {:?}", e);
+                            },
+                        };
                     }
                     recv(fetch_metadata) -> request => match request {
                         Ok(request) => {
-                            handle_fetch_metadata(&*output_spool, request);
+                            Self::handle_fetch_metadata(request, &*output_spool);
                             // Skip the poll so a burst of requests is handled
                             // without intervening polls.
                             continue;
@@ -637,61 +558,104 @@ impl SessionInner {
                     resize_cmd = None;
                 }
 
-                if do_reattach {
-                    info!("executing reattach protocol");
-                    let restore_buf = output_spool.restore_buffer();
-                    if let (true, ClientConnectionMsg::New(conn)) =
-                        (!restore_buf.is_empty(), &mut client_conn)
-                    {
-                        trace!("restore chunk='{}'", String::from_utf8_lossy(&restore_buf[..]));
-                        // send the restore buffer, broken up into chunks so
-                        // that we don't make the client
-                        // allocate too much
-                        for block in restore_buf.chunks(consts::BUF_SIZE) {
-                            let chunk = Chunk { kind: ChunkKind::Data, buf: block };
-
-                            if let Err(err) = chunk.write_to(&mut conn.sink) {
-                                warn!("err writing session-restore buf: {:?}", err);
-                            }
-                        }
-                        if let Err(err) = conn.sink.flush() {
-                            warn!("err flushing session-restore: {:?}", err);
-                        }
-                    }
+                if needs_restore {
+                    Self::restore_term_contents(
+                        &bindings,
+                        output_spool.as_mut(),
+                        &mut client_conn,
+                        &mut session_restore_attacher,
+                        &mut pty_master,
+                    )?;
                 }
 
-                // TODO: what if poll times out on a tick when we have just
-                // set up a restore chunk? It looks like we will just drop the
-                // data as things are now.
+                if !matches!(client_conn, ClientConnReq::New(_)) {
+                    session_restore_attacher = None;
+                }
 
-                // Block until the shell has some data for us so we can be sure
-                // our reads always succeed. We don't want to
-                // end up blocked forever on a read while
-                // a client is trying to attach.
-                let nready = match poll::poll(&mut poll_fds, SHELL_TO_CLIENT_POLL_MS) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        error!("polling pty master: {:?}", e);
-                        return Err(e)?;
+                let poll_timeout_ms = match &session_restore_attacher {
+                    Some(state) => {
+                        let rem = state.deadline.saturating_duration_since(time::Instant::now());
+                        if rem.is_zero() {
+                            0
+                        } else {
+                            rem.as_millis().clamp(1, u128::from(SHELL_TO_CLIENT_POLL_MS)) as u16
+                        }
+                    }
+                    None => SHELL_TO_CLIENT_POLL_MS,
+                };
+
+                // Block until the shell has some data for us (or the client
+                // sends a reply during an active attach handshake) so we can be
+                // sure our reads always succeed. We don't want to end up
+                // blocked forever on a read while a client is trying to attach.
+                let (poll_res, pty_revents, client_revents) = {
+                    let master_fd = poll::PollFd::new(
+                        watchable_master.borrow_fd(),
+                        PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
+                    );
+                    if let (Some(_), ClientConnReq::New(conn)) =
+                        (&session_restore_attacher, &client_conn)
+                    {
+                        let mut fds = [
+                            master_fd,
+                            poll::PollFd::new(
+                                conn.stream.as_fd(),
+                                PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
+                            ),
+                        ];
+                        let res = poll::poll(&mut fds, poll_timeout_ms);
+                        (
+                            res,
+                            fds[0].revents().unwrap_or_else(PollFlags::empty),
+                            Some(fds[1].revents().unwrap_or_else(PollFlags::empty)),
+                        )
+                    } else {
+                        let mut fds = [master_fd];
+                        let res = poll::poll(&mut fds, poll_timeout_ms);
+                        (res, fds[0].revents().unwrap_or_else(PollFlags::empty), None)
                     }
                 };
-                if nready == 0 {
-                    // if timeout
-                    continue;
+                match poll_res {
+                    Ok(_) => {}
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(e) => {
+                        error!("polling pty master: {:?}", e);
+                        Err(e)?;
+                    }
                 }
-                if nready != 1 {
-                    return Err(anyhow!("shell->client thread: expected exactly 1 ready fd"));
+
+                if let Some(revents) = client_revents {
+                    Self::handle_client_poll_wake(
+                        revents,
+                        &bindings,
+                        &mut buf,
+                        output_spool.as_mut(),
+                        &mut client_conn,
+                        &mut session_restore_attacher,
+                        &mut pty_master,
+                    )?;
                 }
-                let hangup = poll_fds[0]
-                    .revents()
-                    .map(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
-                    .unwrap_or(false);
+
+                if session_restore_attacher
+                    .as_ref()
+                    .is_some_and(|s| time::Instant::now() >= s.deadline)
+                {
+                    Self::handle_attach_timeout(
+                        &bindings,
+                        output_spool.as_mut(),
+                        &mut client_conn,
+                        &mut session_restore_attacher,
+                        &mut pty_master,
+                    )?;
+                }
+
+                let hangup = pty_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR);
                 if hangup {
                     info!("pty master hung up, exiting shell->client thread");
 
                     // If we have an attached client conn, make a best effort
                     // attempt to forward the exit status.
-                    if let ClientConnectionMsg::New(mut conn) = client_conn {
+                    if let ClientConnReq::New(mut conn) = client_conn {
                         if let Some(exit_status) =
                             args.child_exit_notifier.wait(Some(SHELL_EXIT_WAIT_DUR))
                         {
@@ -699,6 +663,9 @@ impl SessionInner {
                         }
                     }
                     return Ok(());
+                }
+                if !pty_revents.contains(PollFlags::POLLIN) {
+                    continue;
                 }
                 let len = match unistd::read(pty_master.borrow_fd(), &mut buf) {
                     Ok(l) => l,
@@ -742,7 +709,7 @@ impl SessionInner {
                 }
 
                 let mut reset_client_conn = false;
-                if let (ClientConnectionMsg::New(conn), true) =
+                if let (ClientConnReq::New(conn), true) =
                     (&mut client_conn, has_seen_prompt_sentinel)
                 {
                     let chunk = Chunk { kind: ChunkKind::Data, buf };
@@ -768,7 +735,8 @@ impl SessionInner {
                     }
                 }
                 if reset_client_conn {
-                    client_conn = ClientConnectionMsg::Disconnect;
+                    client_conn = ClientConnReq::Disconnect;
+                    session_restore_attacher = None;
                 }
             }
         };
@@ -776,6 +744,425 @@ impl SessionInner {
         Ok(thread::Builder::new()
             .name(format!("shell->client({})", self.name))
             .spawn(move || log_if_error("error in shell->client", closure()))?)
+    }
+
+    fn build_scan_strategy(
+        bindings: &[(String, keybindings::Action)],
+        output_spool: &mut dyn SessionSpool,
+    ) -> anyhow::Result<InputScanStrategy> {
+        Ok(match output_spool.term_mut() {
+            None => InputScanStrategy::Vt100,
+            Some(term) => {
+                let bindings = bindings
+                    .iter()
+                    .map(|(k, a)| Ok((shpool_vterm::Chord::parse_sequence(k)?, *a)))
+                    .collect::<Result<Vec<_>, shpool_vterm::BindingError>>()
+                    .context("generating keybindings for scanner")?;
+                InputScanStrategy::Vterm(
+                    term.key_scanner(bindings).context("building key scanner")?,
+                )
+            }
+        })
+    }
+
+    fn handle_client_conn(
+        new_conn: ClientConnMsg,
+        output_spool: &mut dyn SessionSpool,
+        client_conn: &mut ClientConnReq,
+        needs_restore: &mut bool,
+        session_restore_attacher: &mut Option<SessionRestoreAttacher>,
+        pty_master: &mut shpool_pty::fork::Master,
+        resize_cmd: &mut Option<ResizeCmd>,
+    ) -> anyhow::Result<()> {
+        match new_conn.req {
+            ClientConnReq::New(conn) => {
+                info!("got new connection (rows={}, cols={})", conn.size.rows, conn.size.cols);
+                *needs_restore = true;
+                *session_restore_attacher = None;
+                let ack = if let ClientConnReq::New(old_conn) = client_conn {
+                    Self::write_exit_chunk(&mut old_conn.sink, 0);
+                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
+                    ClientConnStatus::Replaced
+                } else {
+                    ClientConnStatus::New
+                };
+
+                // Always instantly resize the spool, since we don't
+                // need to inject a delay into that.
+                output_spool.resize(conn.size.clone());
+
+                // First resize the pty to be bigger than it needs to be,
+                // we do this immediately so that the extra size
+                // can "bake" for a little bit, which emacs seems
+                // to require in order to pick up the jiggle.
+                let oversize = TtySize {
+                    rows: conn.size.rows + 1,
+                    cols: conn.size.cols + 1,
+                    xpixel: conn.size.xpixel,
+                    ypixel: conn.size.ypixel,
+                };
+                oversize.set_fd(pty_master.raw_fd())?;
+
+                // Prepare a resize command for pty to execute later.
+                *resize_cmd = Some(ResizeCmd {
+                    size: conn.size.clone(),
+                    when: time::Instant::now().add(REATTACH_RESIZE_DELAY),
+                });
+                *client_conn = ClientConnReq::New(conn);
+
+                if let Err(e) = new_conn.reply.send(ack) {
+                    warn!("sending client connection ack: {:?}", e);
+                }
+                Ok(())
+            }
+            ClientConnReq::Disconnect => {
+                *session_restore_attacher = None;
+                let ack = if let ClientConnReq::New(old_conn) = client_conn {
+                    info!("disconnect, shutting down client stream");
+                    Self::write_exit_chunk(&mut old_conn.sink, 0);
+                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
+                    ClientConnStatus::Detached
+                } else {
+                    info!("disconnect, no client stream to shut down");
+                    ClientConnStatus::DetachNone
+                };
+                *client_conn = ClientConnReq::Disconnect;
+
+                if let Err(e) = new_conn.reply.send(ack) {
+                    warn!("sending client disconnect ack: {:?}", e);
+                }
+                Ok(())
+            }
+            ClientConnReq::DisconnectExit(exit_status) => {
+                *session_restore_attacher = None;
+                let ack = if let ClientConnReq::New(old_conn) = client_conn {
+                    info!("disconnectexit({}), shutting down client stream", exit_status);
+                    old_conn.attach_ready.take();
+
+                    // write an exit status frame so the attach process
+                    // can exit with the same exit code as the child shell
+                    Self::write_exit_chunk(&mut old_conn.sink, exit_status);
+                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
+
+                    ClientConnStatus::Detached
+                } else {
+                    info!("disconnectexit({}), no client stream to shut down", exit_status);
+                    ClientConnStatus::DetachNone
+                };
+                if let Err(e) = new_conn.reply.send(ack) {
+                    warn!("sending client disconnect exit ack: {:?}", e);
+                }
+
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_resize(
+        size: TtySizeChangeMsg,
+        output_spool: &mut dyn SessionSpool,
+        resize_cmd: &mut Option<ResizeCmd>,
+    ) -> anyhow::Result<()> {
+        info!("resize size={:?}", size.req);
+        output_spool.resize(size.req.clone());
+        *resize_cmd = Some(ResizeCmd {
+            size: size.req,
+            // No delay needed for ordinary resizes, just
+            // for reconnects.
+            when: time::Instant::now(),
+        });
+        if let Err(e) = size.reply.send(()) {
+            warn!("sending resize ack: {:?}", e);
+        }
+        Ok(())
+    }
+
+    fn handle_heartbeat(
+        heartbeat: HeartbeatMsg,
+        client_conn: &mut ClientConnReq,
+    ) -> anyhow::Result<()> {
+        let client_present = if let ClientConnReq::New(conn) = client_conn {
+            let chunk = Chunk { kind: ChunkKind::Heartbeat, buf: &[] };
+            let write_result = if test_hooks::maybe_fail("heartbeat-write") {
+                Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+            } else {
+                chunk.write_to(&mut conn.sink).and_then(|_| conn.sink.flush())
+            };
+            match write_result {
+                Ok(_) => {
+                    trace!("wrote heartbeat");
+                    true
+                }
+                Err(e) => {
+                    info!("heartbeat write err, assuming hangup: {:?}", e);
+                    // A failed client write must not terminate the
+                    // session's long-lived output worker. Shut down
+                    // every clone so client->shell also wakes up.
+                    if let Err(err) = shutdown_socket(&conn.stream, net::Shutdown::Both) {
+                        warn!("shutting down client after heartbeat error: {:?}", err);
+                    }
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        if !client_present {
+            *client_conn = ClientConnReq::Disconnect;
+        }
+
+        test_hooks::emit("daemon-wrote-heartbeat");
+
+        if let Err(e) = heartbeat.reply.send((heartbeat.req, client_present)) {
+            warn!("sending heartbeat ack: {:?}", e);
+        }
+
+        Ok(())
+    }
+
+    fn handle_maybe_switch(
+        maybe_switch: MaybeSwitch,
+        client_conn: &mut ClientConnReq,
+    ) -> anyhow::Result<()> {
+        let conn = if let ClientConnReq::New(c) = client_conn {
+            c
+        } else {
+            info!("got MaybeSwitch, but no attached client, dropping");
+            return Ok(());
+        };
+
+        let mut encoded = Vec::new();
+        if let Err(e) = protocol::encode_to(&maybe_switch, &mut encoded) {
+            error!("error encoding MaybeSwitch: {:?}", e);
+            return Ok(());
+        }
+
+        let chunk = Chunk { kind: ChunkKind::MaybeSwitch, buf: &encoded[..] };
+        let write_result = if test_hooks::maybe_fail("maybe-switch-write") {
+            Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+        } else {
+            chunk.write_to(&mut conn.sink).and_then(|_| conn.sink.flush())
+        };
+        match write_result {
+            Ok(_) => {
+                trace!("wrote MaybeSwitch");
+            }
+            Err(e) => {
+                info!("MaybeSwitch write err, assuming hangup: {:?}", e);
+                if let Err(err) = shutdown_socket(&conn.stream, net::Shutdown::Both) {
+                    warn!("shutting down client after MaybeSwitch error: {:?}", err);
+                }
+                *client_conn = ClientConnReq::Disconnect;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Reply to a [`Session::fetch_metadata`] request.
+    fn handle_fetch_metadata(request: MetadataRequest, spool: &dyn session_restore::SessionSpool) {
+        let metadata = SessionMetadata {
+            window_title: spool
+                .window_title()
+                .map(|window_title| String::from_utf8_lossy(window_title).into_owned()),
+        };
+        // Nobody needs the reply if the requester has stopped waiting.
+        let _ = request.send(metadata);
+    }
+
+    fn restore_term_contents(
+        bindings: &[(String, keybindings::Action)],
+        output_spool: &mut dyn SessionSpool,
+        client_conn: &mut ClientConnReq,
+        session_restore_attacher: &mut Option<SessionRestoreAttacher>,
+        pty_master: &mut shpool_pty::fork::Master,
+    ) -> anyhow::Result<()> {
+        info!("executing reattach protocol");
+        let ClientConnReq::New(conn) = client_conn else {
+            return Ok(());
+        };
+
+        if let Some(mut attacher) = output_spool.attacher() {
+            info!("starting iterative attach");
+            let term =
+                output_spool.term_mut().expect("spool returning attacher must provide term_mut");
+            let step = attacher.start(term);
+            match Self::apply_attach_step(&step, conn, pty_master) {
+                Ok(true) => {
+                    *session_restore_attacher = Some(SessionRestoreAttacher {
+                        attacher,
+                        deadline: time::Instant::now() + ATTACH_PROBE_TIMEOUT,
+                    });
+                }
+                Ok(false) => {
+                    conn.signal_attach_ready(Self::build_scan_strategy(bindings, output_spool)?);
+                }
+                Err(err) => {
+                    warn!("err writing initial attach step: {:?}", err);
+                    *client_conn = ClientConnReq::Disconnect;
+                    *session_restore_attacher = None;
+                }
+            }
+            return Ok(());
+        }
+
+        let restore_buf = output_spool.restore_buffer();
+        if !restore_buf.is_empty() {
+            trace!("restore chunk='{}'", String::from_utf8_lossy(&restore_buf[..]));
+            // send the restore buffer, broken up into chunks so
+            // that we don't make the client
+            // allocate too much
+            for block in restore_buf.chunks(consts::BUF_SIZE) {
+                let chunk = Chunk { kind: ChunkKind::Data, buf: block };
+
+                if let Err(err) = chunk.write_to(&mut conn.sink) {
+                    warn!("err writing session-restore buf: {:?}", err);
+                }
+            }
+            if let Err(err) = conn.sink.flush() {
+                warn!("err flushing session-restore: {:?}", err);
+            }
+        }
+        conn.signal_attach_ready(Self::build_scan_strategy(bindings, output_spool)?);
+
+        Ok(())
+    }
+
+    /// Handle readiness events on the client stream during an active iterative
+    /// attach handshake.
+    fn handle_client_poll_wake(
+        revents: PollFlags,
+        bindings: &[(String, keybindings::Action)],
+        buf: &mut [u8],
+        output_spool: &mut dyn SessionSpool,
+        client_conn: &mut ClientConnReq,
+        session_restore_attacher: &mut Option<SessionRestoreAttacher>,
+        pty_master: &mut shpool_pty::fork::Master,
+    ) -> anyhow::Result<()> {
+        if revents.is_empty() {
+            return Ok(());
+        }
+        let ClientConnReq::New(conn) = client_conn else {
+            return Ok(());
+        };
+
+        if !revents.contains(PollFlags::POLLIN) {
+            if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+                info!("client hung up during attach handshake");
+                *client_conn = ClientConnReq::Disconnect;
+                *session_restore_attacher = None;
+            }
+            return Ok(());
+        }
+
+        let n = match conn.stream.read(buf) {
+            Ok(0) => {
+                info!("client EOF during attach handshake");
+                *client_conn = ClientConnReq::Disconnect;
+                *session_restore_attacher = None;
+                return Ok(());
+            }
+            Ok(n) => n,
+            Err(e)
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) =>
+            {
+                return Ok(());
+            }
+            Err(e) => {
+                warn!("reading from client during reattach: {:?}", e);
+                *client_conn = ClientConnReq::Disconnect;
+                *session_restore_attacher = None;
+                return Ok(());
+            }
+        };
+
+        let Some(mut state) = session_restore_attacher.take() else {
+            return Ok(());
+        };
+        let term = output_spool.term_mut().expect("spool returning attacher must provide term_mut");
+        let step = state.attacher.step(term, &buf[..n]);
+        match Self::apply_attach_step(&step, conn, pty_master) {
+            Ok(true) => {
+                if !step.to_terminal.is_empty() {
+                    state.deadline = time::Instant::now() + ATTACH_PROBE_TIMEOUT;
+                }
+                *session_restore_attacher = Some(state);
+            }
+            Ok(false) => {
+                info!("iterative attach complete");
+                conn.signal_attach_ready(Self::build_scan_strategy(bindings, output_spool)?);
+            }
+            Err(err) => {
+                warn!("err writing attach step: {:?}", err);
+                *client_conn = ClientConnReq::Disconnect;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Advance an active iterative attach handshake after its current probe
+    /// round times out.
+    fn handle_attach_timeout(
+        bindings: &[(String, keybindings::Action)],
+        output_spool: &mut dyn SessionSpool,
+        client_conn: &mut ClientConnReq,
+        session_restore_attacher: &mut Option<SessionRestoreAttacher>,
+        pty_master: &mut shpool_pty::fork::Master,
+    ) -> anyhow::Result<()> {
+        let Some(mut state) = session_restore_attacher.take() else {
+            return Ok(());
+        };
+        let ClientConnReq::New(conn) = client_conn else {
+            return Ok(());
+        };
+
+        debug!("attach handshake round timed out");
+        let term = output_spool.term_mut().expect("spool returning attacher must provide term_mut");
+        let step = state.attacher.timed_out(term);
+        match Self::apply_attach_step(&step, conn, pty_master) {
+            Ok(true) => {
+                state.deadline = time::Instant::now() + ATTACH_PROBE_TIMEOUT;
+                *session_restore_attacher = Some(state);
+            }
+            Ok(false) => {
+                info!("iterative attach finished after timeout");
+                conn.signal_attach_ready(Self::build_scan_strategy(bindings, output_spool)?);
+            }
+            Err(err) => {
+                warn!("err writing attach timeout step: {:?}", err);
+                *client_conn = ClientConnReq::Disconnect;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Apply a single step of an iterative attach handshake. Returns whether
+    /// the attacher is still waiting for a reply from the terminal.
+    fn apply_attach_step(
+        step: &shpool_vterm::AttachStep,
+        conn: &mut ClientConn,
+        pty_master: &mut shpool_pty::fork::Master,
+    ) -> anyhow::Result<bool> {
+        if !step.to_terminal.is_empty() {
+            for block in step.to_terminal.chunks(consts::BUF_SIZE) {
+                let chunk = Chunk { kind: ChunkKind::Data, buf: block };
+                chunk.write_to(&mut conn.sink).context("writing attach chunk")?;
+            }
+            conn.sink.flush().context("flushing attach chunk")?;
+        }
+
+        if !step.to_pty.is_empty() {
+            // The master is nonblocking, so wait for room like upstream's write.
+            let mut writer = PtyInputWriter { master: pty_master, stop: &AtomicBool::new(false) };
+            if let Err(err) = writer.write_all(&step.to_pty) {
+                warn!("err writing attach pty chunk: {:?}", err);
+            }
+        }
+
+        Ok(step.awaiting_reply)
     }
 
     fn write_exit_chunk<W: io::Write>(mut sink: W, status: i32) {
@@ -823,22 +1210,27 @@ impl SessionInner {
         let output_sink =
             io::BufWriter::new(client_stream.try_clone().context("wrapping stream in bufwriter")?);
 
+        let (attach_ready_tx, attach_ready_rx) = crossbeam_channel::bounded(1);
         {
             let _s = span!(Level::INFO, "initial_attach_lock(shell_to_client_ctl)").entered();
+            let (client_conn_reply_tx, client_conn_reply_rx) = crossbeam_channel::bounded(1);
             let shell_to_client_ctl = self.shell_to_client_ctl.lock();
             shell_to_client_ctl
                 .client_connection
                 .send_timeout(
-                    ClientConnectionMsg::New(ClientConnection {
-                        sink: output_sink,
-                        size: init_tty_size,
-                        stream: shell_to_client_client_stream,
-                    }),
+                    ClientConnMsg {
+                        req: ClientConnReq::New(ClientConn {
+                            sink: output_sink,
+                            size: init_tty_size,
+                            stream: shell_to_client_client_stream,
+                            attach_ready: Some(attach_ready_tx),
+                        }),
+                        reply: client_conn_reply_tx,
+                    },
                     SHELL_TO_CLIENT_CTL_TIMEOUT,
                 )
                 .context("attaching new client stream to shell->client thread")?;
-            let status = shell_to_client_ctl
-                .client_connection_ack
+            let status = client_conn_reply_rx
                 .recv_timeout(SHELL_TO_CLIENT_CTL_TIMEOUT)
                 .context("waiting for client connection ack (1)")?;
             info!("client connection status={:?}", status);
@@ -855,7 +1247,14 @@ impl SessionInner {
         thread::scope(|s| -> anyhow::Result<()> {
             // Spawn the main data transport threads
             let client_to_shell_h = self.spawn_client_to_shell(
-                s, conn_id, &stop, &pty_master, &mut client_to_shell_client_stream, input)?;
+                s,
+                conn_id,
+                &stop,
+                &pty_master,
+                &mut client_to_shell_client_stream,
+                attach_ready_rx,
+                input,
+            )?;
 
             // Send a steady stream of heartbeats to the client
             // so that if the connection unexpectedly goes
@@ -891,16 +1290,22 @@ impl SessionInner {
             let c_done = child_done.load(Ordering::Acquire);
             {
                 let _s = span!(Level::INFO, "disconnect_lock(shell_to_client_ctl)").entered();
-                let shell_to_client_ctl = self.shell_to_client_ctl.lock();
-                let send_res = shell_to_client_ctl.client_connection.send_timeout(if c_done {
+                let (client_conn_reply_tx, client_conn_reply_rx) = crossbeam_channel::bounded(1);
+                let conn_req = if c_done {
                     let exit_status = child_exit_notifier
                         .wait(Some(Duration::from_secs(0)))
                         .unwrap_or(1);
                     info!("telling shell->client to disconnect with exit status {}", exit_status);
-                    ClientConnectionMsg::DisconnectExit(exit_status)
+                    ClientConnReq::DisconnectExit(exit_status)
                 } else {
                     info!("telling shell->client to disconnect without reaping");
-                    ClientConnectionMsg::Disconnect
+                    ClientConnReq::Disconnect
+                };
+
+                let shell_to_client_ctl = self.shell_to_client_ctl.lock();
+                let send_res = shell_to_client_ctl.client_connection.send_timeout(ClientConnMsg {
+                    req: conn_req,
+                    reply: client_conn_reply_tx,
                 }, SHELL_TO_CLIENT_CTL_TIMEOUT);
 
                 if let Err(send_timeout_err) = send_res {
@@ -910,7 +1315,7 @@ impl SessionInner {
                     // to handle that ourselves
                     shutdown_socket(&client_stream, net::Shutdown::Both)?;
                 } else {
-                    let status = shell_to_client_ctl.client_connection_ack.recv_timeout(SHELL_TO_CLIENT_CTL_TIMEOUT)
+                    let status = client_conn_reply_rx.recv_timeout(SHELL_TO_CLIENT_CTL_TIMEOUT)
                         .context("waiting for client connection ack (2)")?;
                     info!("detached from shell->client, status = {:?}", status);
                 }
@@ -967,21 +1372,13 @@ impl SessionInner {
         stop: &'scope AtomicBool,
         pty_master: &'scope shpool_pty::fork::Master,
         shell_to_client_client_stream: &'scope mut UnixStream,
+        attach_ready_rx: crossbeam_channel::Receiver<InputScanStrategy>,
         mut input: Option<Box<dyn crate::SessionInput + Send>>,
     ) -> anyhow::Result<thread::ScopedJoinHandle<'scope, anyhow::Result<()>>> {
-        let empty_bindings = vec![config::Keybinding {
-            binding: String::from("Ctrl-Space Ctrl-q"),
-            action: keybindings::Action::Detach,
-        }];
-        let bindings = keybindings::Bindings::new(
-            self.config
-                .get()
-                .keybinding
-                .as_ref()
-                .unwrap_or(&empty_bindings)
-                .iter()
-                .map(|binding| (binding.binding.as_str(), binding.action)),
-        );
+        // TODO: DO NOT SUBMIT: delay actually fully building the trie
+        // engine until we know we need it based on the scan strat.
+        let bindings =
+            keybindings::Bindings::new(self.keybindings().iter().map(|(k, a)| (k.as_str(), *a)));
 
         thread::Builder::new()
             .name(format!("client->shell({})", self.name))
@@ -996,8 +1393,27 @@ impl SessionInner {
                 let mut keep_sections = vec![]; // (<start offset>, <end
                                                 // offset>)
                 let mut buf: Vec<u8> = vec![0; consts::BUF_SIZE];
+                let mut to_pty: Vec<u8> = vec![0; consts::BUF_SIZE];
                 let mut partial_keybinding = vec![];
                 let mut input_timeout = None;
+
+                // Wait for shell->client to finish any iterative attach
+                // handshake before reading from the shared unix stream so we
+                // don't race for probe replies.
+                let mut input_scan_strategy = loop {
+                    if stop.load(Ordering::Relaxed) {
+                        info!("recvd stop msg while waiting for attach handshake");
+                        return Ok(());
+                    }
+                    match attach_ready_rx.recv_timeout(consts::JOIN_POLL_DURATION) {
+                        Ok(strat) => break strat,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            info!("attach handshake channel closed, exiting client->shell");
+                            return Ok(());
+                        }
+                    }
+                };
 
                 loop {
                     if stop.load(Ordering::Relaxed) {
@@ -1011,15 +1427,16 @@ impl SessionInner {
                     // shell subprocess and we don't need to worry about
                     // heartbeating to detect hangup or anything like that.
                     //
-                    // Also, note that we don't access through the mutex because reads
-                    // don't need to be excluded from trampling on writes.
+                    // Also, note that we don't access through the mutex because
+                    // reads don't need to be excluded from
+                    // trampling on writes.
                     let timeout = input.as_ref().filter(|i| i.pending())
                         .map(|_| Duration::from_millis(30));
                     if timeout != input_timeout {
                         shell_to_client_client_stream.set_read_timeout(timeout)?;
                         input_timeout = timeout;
                     }
-                    let mut len = match shell_to_client_client_stream.read(&mut buf) {
+                    let len = match shell_to_client_client_stream.read(&mut buf) {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
                             if let Some(input) = &mut input {
@@ -1045,101 +1462,140 @@ impl SessionInner {
                     // not given the need to copy the data),
                     // but just doing it inline doesn't seem have have
                     // a major perf impact, and this way is simpler.
-                    snip_sections.clear();
-                    for (i, byte) in buf[0..len].iter().enumerate() {
-                        use keybindings::BindingResult::*;
-                        match bindings.transition(*byte) {
-                            NoMatch
-                                if !partial_keybinding.is_empty()
-                                    && i < partial_keybinding.len() =>
-                            {
-                                // it turned out the partial keybinding match
-                                // was not
-                                // a real match, so flush it to the output
-                                // stream
-                                debug!(
-                                    "flushing partial keybinding_len={} i={}",
-                                    partial_keybinding.len(),
-                                    i
-                                );
-                                if let Some(input) = &mut input {
-                                    input.process(&partial_keybinding, &mut master_writer, stop)?;
-                                } else {
-                                    master_writer.write_all(&partial_keybinding)
-                                        .context("writing partial keybinding")?;
-                                }
-                                if i > 0 {
-                                    // snip the leading part of the input chunk
-                                    // that
-                                    // was part of this keybinding
-                                    snip_sections.push((i, i - 1));
-                                }
-                                partial_keybinding.clear()
+                    let actions = match &mut input_scan_strategy {
+                        InputScanStrategy::Vt100 => {
+                            snip_sections.clear();
+                            to_pty.clear();
+                            let actions = Self::scan_input_legacy(
+                                &mut bindings,
+                                &mut buf[..len],
+                                &mut to_pty,
+                                &mut snip_sections,
+                                &mut keep_sections,
+                                &mut partial_keybinding,
+                            );
+                            if let Some(input) = &mut input {
+                                input.process(&to_pty, &mut master_writer, stop)?;
+                            } else {
+                                master_writer
+                                    .write_all(&to_pty[..])
+                                    .context("writing client chunk")?;
                             }
-                            NoMatch => {
-                                partial_keybinding.clear();
-                            }
-                            Partial => {
-                                partial_keybinding.push(*byte);
-                            }
-                            Match(action) => {
-                                info!("{:?} keybinding action fired", action);
-                                let keybinding_len = partial_keybinding.len() + 1;
-                                if keybinding_len < i {
-                                    // this keybinding is wholly contained in
-                                    // buf
-                                    debug!("snipping keybinding_len={} i={}", keybinding_len, i);
-                                    snip_sections.push((keybinding_len, i));
-                                } else {
-                                    // this keybinding was split across multiple
-                                    // input buffers, just snip the last bit
-                                    debug!("snipping split keybinding i={}", i);
-                                    snip_sections.push((i + 1, i));
-                                }
-                                partial_keybinding.clear();
 
-                                use keybindings::Action::*;
-                                match action {
-                                    Detach => {
-                                        self.action_detach()?;
-                                        debug!("exiting client->shell thread after detach");
-                                        return Ok(());
-                                    }
-                                    NoOp => {}
-                                }
+                            master_writer.flush().context("flushing input from client to shell")?;
+                            actions
+                        }
+                        InputScanStrategy::Vterm(scanner) => {
+                            let scan_results = scanner.scan(&buf[..len]);
+                            if let Some(input) = &mut input {
+                                input.process(&scan_results.to_pty, &mut master_writer, stop)?;
+                            } else {
+                                master_writer
+                                    .write_all(&scan_results.to_pty[..])
+                                    .context("writing vterm scanned client chunk")?;
+                            }
+                            master_writer.flush().context("flushing input from client to shell")?;
+                            scan_results.actions.into_iter().map(|(_, a)| a).collect()
+                        }
+                    };
+
+                    for action in actions {
+                        match action {
+                            keybindings::Action::Detach => {
+                                self.action_detach()?;
+                                debug!("exiting client->shell thread after detach");
+                                return Ok(());
+                            }
+                            keybindings::Action::NoOp => {
+                                info!("NoOp action fired");
                             }
                         }
                     }
-                    if !partial_keybinding.is_empty() {
-                        // we have a partial keybinding pending, so don't write
-                        // it to the output stream immediately
-                        let snip_chunk_len = if partial_keybinding.len() > len {
-                            len
-                        } else {
-                            partial_keybinding.len()
-                        };
-                        debug!(
-                            "end of buf w/ partial keybinding_len={} snip_chunk_len={} buf_len={}",
-                            partial_keybinding.len(),
-                            snip_chunk_len,
-                            len
-                        );
-                        snip_sections.push((snip_chunk_len, len - 1));
-                    }
-                    len = snip_buf(&mut buf[..], len, &snip_sections[..], &mut keep_sections);
-
-                    if let Some(input) = &mut input {
-                        input.process(&buf[..len], &mut master_writer, stop)?;
-                    } else {
-                        master_writer.write_all(&buf[0..len]).context("writing client chunk")?;
-                    }
-
-                    master_writer.flush().context("flushing input from client to shell")?;
-
-                    debug!("flushed chunk of len {}", len);
                 }
             })
             .map_err(|e| anyhow!("{:?}", e))
+    }
+
+    fn scan_input_legacy<'input>(
+        bindings: &mut keybindings::Bindings,
+        buf: &'input mut [u8],
+        to_pty: &'input mut Vec<u8>, // storage for the to_pty buffer
+        snip_sections: &mut Vec<(usize, usize)>,
+        keep_sections: &mut Vec<(usize, usize)>,
+        partial_keybinding: &mut Vec<u8>,
+    ) -> Vec<keybindings::Action> {
+        let mut actions = vec![];
+
+        // We might be able to gain some perf by doing this scanning
+        // in a background thread (though maybe
+        // not given the need to copy the data),
+        // but just doing it inline doesn't seem have have
+        // a major perf impact, and this way is simpler.
+        snip_sections.clear();
+        for (i, byte) in buf.iter().enumerate() {
+            use keybindings::BindingResult::*;
+            match bindings.transition(*byte) {
+                NoMatch if !partial_keybinding.is_empty() && i < partial_keybinding.len() => {
+                    // it turned out the partial keybinding match
+                    // was not
+                    // a real match, so flush it to the output
+                    // stream
+                    debug!("flushing partial keybinding_len={} i={}", partial_keybinding.len(), i);
+                    to_pty.extend_from_slice(partial_keybinding);
+                    if i > 0 {
+                        // snip the leading part of the input chunk
+                        // that
+                        // was part of this keybinding
+                        snip_sections.push((i, i - 1));
+                    }
+                    partial_keybinding.clear()
+                }
+                NoMatch => {
+                    partial_keybinding.clear();
+                }
+                Partial => {
+                    partial_keybinding.push(*byte);
+                }
+                Match(action) => {
+                    info!("{:?} keybinding action fired", action);
+                    let keybinding_len = partial_keybinding.len() + 1;
+                    if keybinding_len < i {
+                        // this keybinding is wholly contained in
+                        // buf
+                        debug!("snipping keybinding_len={} i={}", keybinding_len, i);
+                        snip_sections.push((keybinding_len, i));
+                    } else {
+                        // this keybinding was split across multiple
+                        // input buffers, just snip the last bit
+                        debug!("snipping split keybinding i={}", i);
+                        snip_sections.push((i + 1, i));
+                    }
+                    partial_keybinding.clear();
+
+                    actions.push(action);
+                }
+            }
+        }
+        if !partial_keybinding.is_empty() {
+            // we have a partial keybinding pending, so don't write
+            // it to the output stream immediately
+            let snip_chunk_len = if partial_keybinding.len() > buf.len() {
+                buf.len()
+            } else {
+                partial_keybinding.len()
+            };
+            debug!(
+                "end of buf w/ partial keybinding_len={} snip_chunk_len={} buf_len={}",
+                partial_keybinding.len(),
+                snip_chunk_len,
+                buf.len()
+            );
+            snip_sections.push((snip_chunk_len, buf.len() - 1));
+        }
+        let len = snip_buf(buf, buf.len(), snip_sections, keep_sections);
+        to_pty.extend_from_slice(&buf[..len]);
+
+        actions
     }
 
     #[instrument(skip_all)]
@@ -1166,15 +1622,17 @@ impl SessionInner {
                         return Ok(());
                     }
                     {
+                        let (heartbeat_reply_tx, heartbeat_reply_rx) =
+                            crossbeam_channel::bounded(1);
                         let shell_to_client_ctl = self.shell_to_client_ctl.lock();
 
                         let request_id =
                             shell_to_client_ctl.next_heartbeat_id.fetch_add(1, Ordering::Relaxed);
 
-                        match shell_to_client_ctl
-                            .heartbeat
-                            .send_timeout(request_id, SHELL_TO_CLIENT_CTL_TIMEOUT)
-                        {
+                        match shell_to_client_ctl.heartbeat.send_timeout(
+                            HeartbeatMsg { req: request_id, reply: heartbeat_reply_tx },
+                            SHELL_TO_CLIENT_CTL_TIMEOUT,
+                        ) {
                             // If the channel is disconnected, it means that the
                             // shell exited and the shell->client process exited
                             // cleanly. We should not raise a ruckus.
@@ -1193,10 +1651,7 @@ impl SessionInner {
                             _ => {}
                         }
                         let client_present = loop {
-                            match shell_to_client_ctl
-                                .heartbeat_ack
-                                .recv_timeout(SHELL_TO_CLIENT_CTL_TIMEOUT)
-                            {
+                            match heartbeat_reply_rx.recv_timeout(SHELL_TO_CLIENT_CTL_TIMEOUT) {
                                 // If the channel is disconnected, it means that
                                 // the shell exited and the shell->client
                                 // process exited cleanly. We should not raise a
@@ -1272,18 +1727,36 @@ impl SessionInner {
     }
 
     //
-    // actions which can be bound to keybindings
+    // Keybindings and action handlers
     //
+
+    fn keybindings(&self) -> Vec<(String, keybindings::Action)> {
+        let empty_bindings = vec![config::Keybinding {
+            binding: String::from("Ctrl-Space Ctrl-q"),
+            action: keybindings::Action::Detach,
+        }];
+        self.config
+            .get()
+            .keybinding
+            .as_ref()
+            .unwrap_or(&empty_bindings)
+            .iter()
+            .map(|binding| (String::from(&binding.binding), binding.action))
+            .collect()
+    }
 
     #[instrument(skip_all)]
     fn action_detach(&self) -> anyhow::Result<()> {
+        let (client_conn_reply_tx, client_conn_reply_rx) = crossbeam_channel::bounded(1);
         let shell_to_client_ctl = self.shell_to_client_ctl.lock();
         shell_to_client_ctl
             .client_connection
-            .send_timeout(ClientConnectionMsg::Disconnect, SHELL_TO_CLIENT_CTL_TIMEOUT)
+            .send_timeout(
+                ClientConnMsg { req: ClientConnReq::Disconnect, reply: client_conn_reply_tx },
+                SHELL_TO_CLIENT_CTL_TIMEOUT,
+            )
             .context("signaling client detach to shell->client thread")?;
-        let status = shell_to_client_ctl
-            .client_connection_ack
+        let status = client_conn_reply_rx
             .recv_timeout(SHELL_TO_CLIENT_CTL_TIMEOUT)
             .context("waiting for client connection ack (3)")?;
 
@@ -1302,30 +1775,17 @@ pub struct ShellToClientCtl {
     /// shell->client thread by sending it down this channel. A disconnect
     /// is signaled by sending None down this channel. Dropping the channel
     /// entirely causes the shell->client thread to exit.
-    pub client_connection: crossbeam_channel::Sender<ClientConnectionMsg>,
-    /// A control channel for the shell->client thread. Acks the addition of a
-    /// fresh client connection.
-    pub client_connection_ack: crossbeam_channel::Receiver<ClientConnectionStatus>,
+    pub client_connection: crossbeam_channel::Sender<ClientConnMsg>,
 
     /// A control channel for the shell->client thread. Used to signal size
     /// changes so that the output spool will correctly reflect the size of
     /// the user's tty.
-    pub tty_size_change: crossbeam_channel::Sender<TtySize>,
-    /// A control channel for the shell->client thread. Acks the completion of a
-    /// spool resize.
-    pub tty_size_change_ack: crossbeam_channel::Receiver<()>,
+    pub tty_size_change: crossbeam_channel::Sender<TtySizeChangeMsg>,
 
     // A control channel telling the shell->client thread to issue
     // a heartbeat to check if the client is still listening. The payload
     // is a request id, which the ack echoes back.
-    pub heartbeat: crossbeam_channel::Sender<u64>,
-    // The request id of the heartbeat this ack answers, and a flag that is
-    // true if the client is still listening, false if it has hung up on us.
-    //
-    // The heartbeat thread gives up waiting for an ack that takes too long,
-    // so a late ack can still turn up afterwards. The id is what lets the
-    // next read tell that ack apart from its own and discard it.
-    pub heartbeat_ack: crossbeam_channel::Receiver<(u64, bool)>,
+    pub heartbeat: crossbeam_channel::Sender<HeartbeatMsg>,
 
     /// The id to give the next heartbeat request.
     pub next_heartbeat_id: std::sync::atomic::AtomicU64,

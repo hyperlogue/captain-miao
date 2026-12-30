@@ -665,3 +665,36 @@ fn a_missing_clipboard_bridge_preserves_codex_ctrl_v() {
     assert_eq!(read_until(&mut client, b"done"), b"\x16done");
     assert!(!pool.images().exists());
 }
+
+#[test]
+fn a_finished_session_releases_a_pty_its_background_process_still_holds() {
+    let pool = Pool::new();
+    // The background process ignores the hangup its session leader's exit
+    // sends, then writes until the pool closes the other end of its terminal.
+    std::fs::write(
+        pool.root.path().join("app.sh"),
+        "trap '' HUP\nprintf READY\n\
+         (while printf . 2>/dev/null; do sleep 0.05; done; : > released) &\n",
+    )
+    .unwrap();
+    let mut client = pool.attach(true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        assert!(Instant::now() < deadline, "session did not report its exit");
+        let (kind, bytes) = read_chunk(&mut client);
+        if kind == 2 {
+            break i32::from_le_bytes(bytes.try_into().unwrap());
+        }
+    };
+    assert_eq!(status, 0);
+
+    let released = pool.root.path().join("released");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !released.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the pool kept a finished session's terminal open"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

@@ -1,13 +1,14 @@
 # Local libshpool extension
 
-Source: the crates.io `libshpool` 0.11.7 package, under Apache-2.0 (`LICENSE`).
+Source: the crates.io `libshpool` 0.11.8 package, under Apache-2.0 (`LICENSE`).
 The manifest is the registry's normalized manifest; upstream source and its
 copyright notices are retained.
-Two upstream TODO author labels are omitted from comments.
+One upstream TODO author label is omitted from a comment.
 
-This copy exports `SessionSpool` and adds the optional `Hooks::session_spool`
-factory. The daemon passes the returned spool to its existing PTY output
-thread. A caller returning `None` gets the upstream restore behavior.
+This copy exports `SessionSpool`, which upstream made private in 0.11.8, and
+adds the optional `Hooks::session_spool` factory. The daemon passes the
+returned spool to its existing PTY output thread. A caller returning `None`
+gets the upstream restore behavior.
 
 captain-miao uses the factory to retain terminal modes while discarding screen
 contents. The output thread owns the parser, processes detached output, and
@@ -32,7 +33,13 @@ even while the application is not reading. Pending input from that client is
 discarded on cancellation; bytes already accepted by the PTY stay queued.
 The existing force-attach retries and wire protocol are unchanged.
 
-Patch points: `src/lib.rs`, `src/hooks.rs`, `src/daemon/server.rs`, and
-`src/daemon/shell.rs`. Keep the extension confined to those points when
-updating the pinned source. The caller and regression tests live in
-`crates/cm-server`; the terminal mode parser lives in `crates/cm-core`.
+When a session's child exits, its output thread returns, as it did in 0.11.7.
+Upstream 0.11.8 waits there for the PTY to hang up. The server joins that
+thread before dropping the PTY, so a background process still holding the
+terminal would keep the thread and its descriptors until it exits.
+
+Patch points: `src/lib.rs`, `src/hooks.rs`, `src/session_restore.rs`,
+`src/daemon/server.rs`, and `src/daemon/shell.rs`. Keep the extension confined
+to those points when updating the pinned source. The caller and regression
+tests live in `crates/cm-server`; the terminal mode parser lives in
+`crates/cm-core`.
