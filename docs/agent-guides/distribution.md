@@ -9,8 +9,9 @@ CI changes. [Crate split](../crate-split.md) owns the architecture; the
 Allow seven full days after publication before adopting a dependency.
 Run `nix develop -c cargo update` to apply the registry cooldown from
 `.cargo/config.toml`. For Git dependencies and flake inputs, select revisions
-from upstream history at the cutoff. For nixpkgs, use a published
-`nixos-unstable` channel snapshot. Check transitive flake inputs too.
+from upstream history at the cutoff. Tower is exempt: take its latest `main`.
+For nixpkgs, use a published `nixos-unstable` channel snapshot. Check transitive
+flake inputs too.
 After updating Fenix, match `rust-toolchain.toml` to the shell's `rustc --version`.
 Before running the workspace tests with a new Cargo, verify its test executable
 layout still invokes private roots with
