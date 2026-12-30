@@ -483,9 +483,8 @@ pub(crate) fn stop(key: &SessionKey) -> Option<io::Result<()>> {
 }
 
 /// Stores `flags` on the session `key` names: the pin as a tag, and the
-/// follow-up as its attention. The linked Tower can only acknowledge
-/// attention, so a follow-up it has not raised itself is refused. Returns
-/// false when Tower runs no such session.
+/// follow-up as its attention, which Tower clears when the session next
+/// works. Returns false when Tower runs no such session.
 pub(crate) fn set_flags(key: &SessionKey, flags: SessionFlags) -> io::Result<bool> {
     if !has_records() {
         return Ok(false);
@@ -496,13 +495,7 @@ pub(crate) fn set_flags(key: &SessionKey, flags: SessionFlags) -> io::Result<boo
     };
     let (mut add, mut remove) = (Vec::new(), Vec::new());
     if flags.pinned { &mut add } else { &mut remove }.push(PINNED.to_string());
-    let record = local.patch_tags(&id, &add, &remove, !flags.follow_up)?;
-    if flags.follow_up && !record.needs_attention {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this build's Tower cannot mark a session as needing input",
-        ));
-    }
+    local.patch_tags(&id, &add, &remove, Some(flags.follow_up))?;
     Ok(true)
 }
 
@@ -529,6 +522,7 @@ pub(crate) fn watch(changed: impl Fn() + Send + 'static) -> io::Result<SessionWa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower_agents::runtime::{LauncherPlan, RuntimeState};
 
     #[test]
     fn every_agent_maps_to_a_harness_and_back() {
@@ -555,6 +549,76 @@ mod tests {
         assert!(launch_runtime(AgentKind::Codex).is_err());
         assert!(launch_runtime(AgentKind::Claude).unwrap().1.is_none());
         assert!(local(None).is_ok());
+    }
+
+    #[test]
+    fn a_local_session_keeps_its_follow_up_until_it_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let _roots = cm_core::roots::install_for_test(cm_core::roots::Roots::under(dir.path()));
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let plan = local(None)
+            .unwrap()
+            .prepare(
+                "L1-1",
+                AgentSpec {
+                    harness: Harness::ClaudeCode,
+                    cwd: cwd.clone(),
+                    args: Vec::new(),
+                    mode: None,
+                    resume: None,
+                    fork: false,
+                    native_home: None,
+                },
+            )
+            .unwrap();
+        let recorded: LauncherPlan =
+            serde_json::from_slice(&std::fs::read(&plan).unwrap()).unwrap();
+        // This process stands in for the launcher of an idle session.
+        let launcher = tower_pal::process_identity(std::process::id()).unwrap();
+        let state = RuntimeState {
+            id: recorded.id,
+            generation: recorded.generation,
+            harness: Harness::ClaudeCode,
+            status: "idle".into(),
+            cwd,
+            native: None,
+            display_name: None,
+            detail: AgentDetail::default(),
+            launcher_pid: launcher.pid,
+            launcher_start_time: launcher.start_time,
+            boot_id: tower_pal::boot_id().unwrap(),
+            agent_pid: None,
+            agent_start_time: None,
+            seq: 1,
+            updated_at: 1,
+            stop_requested: false,
+            exit_code: None,
+            attention: None,
+            attention_cleared: None,
+            version: None,
+            private: Default::default(),
+        };
+        tower_pal::write_private(
+            &plan.with_file_name("state.json"),
+            &serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        let key = SessionKey(launcher.pid.to_string());
+        for flags in [
+            SessionFlags {
+                pinned: false,
+                follow_up: true,
+            },
+            SessionFlags {
+                pinned: true,
+                follow_up: true,
+            },
+            SessionFlags::default(),
+        ] {
+            assert!(set_flags(&key, flags).unwrap());
+            assert_eq!(rows("")[0].flags, Some(flags));
+        }
     }
 
     #[test]

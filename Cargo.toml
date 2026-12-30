@@ -3,7 +3,7 @@ members = ["crates/cm-core", "crates/cm-server", "crates/cm-client", "xtask"]
 exclude = ["vendor/libshpool"]
 
 [workspace.dependencies]
-tower-agents = { git = "https://github.com/hyperlogue/tower", rev = "c53bd21dd16fddaa8545f170b863ecedc0156f6f" }
+tower-agents = { git = "https://github.com/hyperlogue/tower", rev = "c799433d11e7f17a69254983121264cbb06254f3" }
 tar = { version = "0.4", default-features = false }
 
 [patch.crates-io]
@@ -50,13 +50,13 @@ tar.workspace = true
 cm-core = { path = "crates/cm-core" }
 # Tower runs local sessions when `CAPTAIN_MIAO_TOWER` is set (src/tower.rs).
 # Pin all Tower crates together with the binaries embedded by xtask.
-tower-launcher = { git = "https://github.com/hyperlogue/tower", rev = "c53bd21dd16fddaa8545f170b863ecedc0156f6f" }
-tower-clipboard = { git = "https://github.com/hyperlogue/tower", rev = "c53bd21dd16fddaa8545f170b863ecedc0156f6f" }
-tower-terminal = { git = "https://github.com/hyperlogue/tower", rev = "c53bd21dd16fddaa8545f170b863ecedc0156f6f" }
+tower-launcher = { git = "https://github.com/hyperlogue/tower", rev = "c799433d11e7f17a69254983121264cbb06254f3" }
+tower-clipboard = { git = "https://github.com/hyperlogue/tower", rev = "c799433d11e7f17a69254983121264cbb06254f3" }
+tower-terminal = { git = "https://github.com/hyperlogue/tower", rev = "c799433d11e7f17a69254983121264cbb06254f3" }
 tower-agents.workspace = true
-tower-protocol = { git = "https://github.com/hyperlogue/tower", rev = "c53bd21dd16fddaa8545f170b863ecedc0156f6f", features = ["framing"] }
+tower-protocol = { git = "https://github.com/hyperlogue/tower", rev = "c799433d11e7f17a69254983121264cbb06254f3", features = ["framing"] }
 # The dashboard speaks to a host's Tower over its (forwarded) socket.
-tower-client = { git = "https://github.com/hyperlogue/tower", rev = "c53bd21dd16fddaa8545f170b863ecedc0156f6f" }
+tower-client = { git = "https://github.com/hyperlogue/tower", rev = "c799433d11e7f17a69254983121264cbb06254f3" }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "process", "signal"] }
@@ -130,6 +130,8 @@ tiny-skia = "0.12"
 cm-core = { path = "crates/cm-core", features = ["test-support"] }
 # Private state roots for the tests that run the real binary.
 tempfile = "3"
+# The process identity Tower uses to tell that a session's launcher is running.
+tower-pal = { git = "https://github.com/hyperlogue/tower", rev = "c799433d11e7f17a69254983121264cbb06254f3" }
 
 [profile.release]
 # Strip symbols from the release binary (~0.9 MB smaller); we ship the binary,

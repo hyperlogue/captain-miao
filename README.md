@@ -304,6 +304,10 @@ one. New and restarted local sessions then start on Tower.
 Sessions started earlier keep running and show `↻` after their status; restart
 an idle one to move it to Tower.
 
+Antigravity sessions on Tower need Tower's hook plugin. Run
+`tower-cli hooks install antigravity` once on each host, as the user running
+the agent. Without the plugin, a launch or resume stops and shows that command.
+
 Fresh native Codex sessions show **Idle** once the process has started and
 before its first hook reports activity: Codex can defer that hook until the
 first prompt. This display convention does not confirm startup has finished.
