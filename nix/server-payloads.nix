@@ -65,6 +65,12 @@ assert lib.assertMsg (targets != []) "captain-miao-server-payloads: `targets` mu
         export HOME="$TMPDIR"
         export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
       '';
+      # crane first runs the build command below on stub sources, to cache
+      # dependencies. Those keep `.cargo/config.toml` but not the runner it
+      # names, and `cargo run` fails without it.
+      extraDummyScript = ''
+        install -Dm755 ${../.cargo/test-runner} $out/.cargo/test-runner
+      '';
       # `prepare-servers --out` already writes `<target>/miao-server`, which is
       # exactly the layout the directory variable expects — so `$out` is the
       # output directory directly and there is nothing to install afterwards.
