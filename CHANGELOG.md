@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-31
+
+**This release still includes `miao-server`.** The v0.19.0 notes said the next release would support only Tower. That change has moved to a later release. Follow the [migration guide and discussion](https://github.com/hyperlogue/captain-miao/issues/13) to prepare.
+
+### New
+
+- **SSH reconnects** keep a host's sessions listed at their last known status and queue your commands until the host confirms each session is still there.
+- **Session launcher** lists directories by name with the parent path alongside, in a single panel with the launch settings.
+- **Antigravity on Tower** now needs Tower's hook plugin, which you install once on each host with `tower-cli hooks install antigravity`.
+
+### Fixed
+
+- **Directory search** lists the path you type only after confirming that it exists.
+- **Model and effort** reset without showing an error when you switch host or harness.
+- **Needs-input marks** on Tower sessions stay set instead of reverting, and hosts whose Tower is too old to store them report an error.
+- **Tower session tabs** with clipboard sharing wait up to 30 seconds for the host to reconnect instead of failing and opening a duplicate.
+- **Codex on local Tower** supports `/side` conversations in app-server mode and reconnects after app-server updates.
+- **Claude Code on local Tower** no longer shows as working because of shell activity alone.
+- **Antigravity on local Tower** keeps settings changes between sessions and stays on the main conversation when subagents start.
+- **Nix packages** `captain-miao-with-servers` and `captain-miao-server-payloads` build again.
+
 ## [0.19.0] - 2026-12-12
 
 **This is the last release to support `miao-server`. The next release will support only Tower.** Follow the [migration guide and discussion](https://github.com/hyperlogue/captain-miao/issues/13) before upgrading beyond v0.19.0.
@@ -968,7 +989,8 @@ cut. 0.2.0 is the first version published as a complete set.)
 - **Linux binaries are glibc builds** (built against glibc 2.35, so Ubuntu
   22.04+, Debian 12+, RHEL 9+). musl/Alpine needs a source build.
 
-[Unreleased]: https://github.com/hyperlogue/captain-miao/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/hyperlogue/captain-miao/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/hyperlogue/captain-miao/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/hyperlogue/captain-miao/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hyperlogue/captain-miao/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/hyperlogue/captain-miao/compare/v0.17.0...v0.17.1
