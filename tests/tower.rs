@@ -418,6 +418,10 @@ async fn an_attach_whose_link_drops_during_setup_attaches_in_the_same_window() {
     await_output(&mut screen, &mut seen, "agent screen").await;
     let exited = serde_json::json!({"type": "exited", "name": "pool-1", "code": 0});
     control(&mut client, exited).await;
+    // Keep reading, as a terminal does. macOS holds an exiting session leader
+    // until everything it wrote has been read.
+    let mut screen = screen.into_std().await;
+    std::thread::spawn(move || std::io::copy(&mut screen, &mut std::io::sink()));
     let status = await_exit(&mut child, "the end of the session").await;
     assert!(status.success(), "{status}: {seen}");
     drop(slave);
